@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Environments and secrets
+.venv/
+.env
+.env.*
+
+# Test and tool caches
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Mesh and scratch output
+*.msh
+*.geo_unrolled
+
+# Editors and OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

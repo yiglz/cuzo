@@ -1,0 +1,826 @@
+"""Synthesis: a target impedance → the trace width w or the pair gap s.
+
+Flow:
+1. validate the request (`structure.solve`: target, vary, range) and the settings;
+2. starting point: the seed of `synth.initial_guess` (numerical inversion of a cited closed form), or, for a
+   surface-microstrip pair varied in s (no closed form), one Newton step in ln s from s = w with the discrete
+   shape derivative; without either, the geometric centre of the range;
+3. bracket: Z at x0·(1 ± 0.1), then geometric expansion (factor 2) towards the target until g = Z − target
+   changes sign or a range end is reached; a range end is analysed only when the expansion reaches it (lazy
+   reachability); at a range end without a sign change the other end is analysed too, and a target outside the
+   span of the two ends raises `TargetUnreachableError` with that span; a point whose analysis raises `MeshError`
+   (range end or expansion point) is a meshing boundary: the effective end on its side is the nearest point
+   analysed towards the interior, or the first analysable value stepped inward from it (×1.25, at most 8 steps)
+   when there is none yet, with a warning; a target outside the span but within a range end's estimate
+   (|Z(end) − target| ≤ est(end) · Z(end), est(end) the end analysis's `est_error_by_output` of the target output)
+   is a plateau answer: that end is returned with `synthesis.converged = true` and a warning naming the plateau;
+4. Brent's method ([Brent] R. P. Brent, *Algorithms for Minimization without Derivatives*, Prentice-Hall, 1973;
+   `scipy.optimize.brentq`) on g inside the bracket, xtol = 1.28e-4 relative, maxiter 50. Inner evaluations at
+   the product discretisation: on the refined mesh of the last fresh analysis with its vertices moved to the new
+   geometry (`mesh.morph`, ±20 % range, 20° minimum-angle check; a warm start), one bracketed level without
+   refinement; a fresh `analyze()` at product when the move is out of range, the moved mesh fails the angle check,
+   or the estimate on the moved mesh exceeds err_tol (a point already analysed fresh in the same call reuses that
+   analysis). For a Zdiff or Zodd target every inner evaluation solves only the odd half (Zdiff = 2·Zodd);
+5. a fresh `analyze()` of the final geometry at the requested preset, returned with the `synthesis` block.
+
+Trapezoids of the core-6 families: w is varied with the etch factor EF held fixed (`structure.etch` required for
+vary w), so w_top = w − 2t/EF follows w; a range whose lower end is ≤ w_min = 2t/EF starts at w_min·END_STEP with a
+warning (the geometry boundary), and every search point, morphed or fresh, is checked against w_min first. Pairs
+varied in s keep w and w_top.
+
+Coated, embedded and layered cross-sections: the inner meshes move by the line map (`synth.mover`); a fresh inner
+analysis gets the family's product analysis budget (`presets`: 2 s core-6 and gcpw, 4 s embedded_ms, layered_sl and
+cpw, 8 s coated_ms, 12 s layered_ms) and the final analysis's reserve is that budget, so the default total is the
+family's search budget (`PRODUCT_SEARCH_S`) plus that reserve (for example 12 + 8 s coated_ms, 12 + 12 s
+layered_ms). For a coated trapezoid pair varied in s, the groove band of s (`families.groove_band`: the facing mask
+coatings leave an air groove below 40°) is excluded from the search: its inner ends stepped by END_STEP, the side
+chosen by Z at those ends (Zdiff rises with s), a target in the gap between them is unreachable, and every search
+point is checked against the band first.
+
+The whole synthesis is bounded by `settings.budget.time_s` = the search budget (product 5 s, fine 120 s) plus a
+reserve for the final analysis equal to the requested preset's analysis budget (product 2 s, fine 30 s), so by
+default product 7 s, fine 150 s for core-6. A caller's `time_s` is the total, split between the search and the final
+analysis in the default proportion (product 5 : 2, fine 120 : 30). A search that runs out of its share, or
+`maxiter`, gives `synthesis.converged = false` with a warning, never an error; the final analysis then runs on the
+best point found, always with its full reserve. A fresh inner analysis gets min(the family's product budget · k,
+the search's remaining time), k = max(1, the caller's search budget / the default search budget) =
+max(1, total / the default total): 1 at default settings or below them, so a larger caller budget also reaches the
+inner analyses. An inner evaluation that does not converge (time budget or any other reason) is never used as a
+data point, bracket point or range end: the search stops there with `synthesis.converged = false` and a warning
+naming the point and the reason, and the final analysis runs at the closest valid evaluated point.
+"""
+
+import logging
+import math
+import time
+from dataclasses import dataclass, field, replace
+
+from scipy.constants import c as C_LIGHT
+from scipy.optimize import brentq
+
+from cuzo.adapt.loop import AdaptSettings, evaluate_fixed
+from cuzo.adapt.truncation import dirichlet_wall_capacitances
+from cuzo.api import (Solved, budget_class, half_problem, microstrip_meshing, phase8_family, resolved_si, solve,
+                           stripline_meshing)
+from cuzo.errors import InvalidInputError, MeshError, TargetUnreachableError
+from cuzo.geometry._fields import check_keys, one_of, positive, require_dict
+from cuzo.geometry.builder import (CoplanarSI, StriplineSI, build_coplanar, build_microstrip, build_stripline,
+                                       mirror_symmetric, with_values)
+from cuzo.geometry.families import groove_band, resolve
+from cuzo.geometry.stackup import validate_stackup
+from cuzo.geometry.structure import validate_structure
+from cuzo.hashing import input_hash
+from cuzo.laminates import SYNTHESIS_REFUSAL, refuse_reference
+from cuzo.presets import PRESET_VALUES, resolve_settings, with_band_default
+from cuzo.synth import initial_guess as ig
+from cuzo.mesh import prepare
+from cuzo.mesh.morph import MAX_MOVE
+from cuzo.synth.mover import Mover, predicted_move
+from cuzo.synth.sensitivity import REL_STEP, dlnz_dp
+from cuzo.synth.tolerance import resolve_tolerances
+
+logger = logging.getLogger(__name__)
+
+_UM = 1e-6  # m per µm
+ROOT_XTOL = 1.28e-4  # relative: brentq's xtol is ROOT_XTOL × the bracket's lower end; calibrated as the largest
+# 1e-6·2^k with |∂lnZ/∂lnx|·xtol ≤ 1e-4 (Z within 1e-4 relative) on every synthesis calibration case
+MAXITER = 50  # Brent iterations
+BRACKET_STEP = 0.1  # first bracket x0·(1 ± 0.1)
+EXPAND = 2.0  # geometric expansion factor of the bracket
+END_STEP, END_STEPS = 1.25, 8  # stepping inward from a meshing boundary with no analysed point yet
+INNER_PRESET = "product"  # inner evaluations at the product discretisation
+SEARCH_BUDGET_S = {"product": 5.0, "fine": 120.0}  # default search budget, s (product: core-6; per family below)
+# Product search budget per family, s: the knee of the measured curve of converged syntheses against the search
+# budget (the smallest budget after which more search adds little). Classes from the resolved input
+# (`search_class`); fine keeps SEARCH_BUDGET_S["fine"] for every family.
+PRODUCT_SEARCH_S = {"core-6": 5.0, "gcpw": 5.0, "embedded_ms": 5.0, "layered_sl": 8.0, "cpw": 8.0, "coated_ms": 12.0,
+                    "layered_ms": 12.0}
+TIME_BUDGET_S = {k: v + PRESET_VALUES[k].budget["time_s"] for k, v in SEARCH_BUDGET_S.items()}  # + final reserve
+TARGETS = {"z0": "z0", "zdiff": "z_diff", "zodd": "z_odd"}  # request name → result output
+
+
+@dataclass(frozen=True)
+class Request:
+    name: str  # "z0" | "zdiff" | "zodd"
+    target: float  # Ω
+    vary: str  # "w" | "s"
+    lo: float  # µm
+    hi: float
+    structure: dict  # the request with solve = analyze and the varied field left to `at`
+    family: str
+    seed: float | None  # µm; None for surface-microstrip pairs varied in s and where no closed form reaches
+    tolerances: dict | None = None  # `structure.tolerances` as given: applied to the final analysis only
+    w_min: float | None = None  # µm; trapezoid varied in w at fixed EF: w_top > 0 ⇔ w > w_min = 2t/EF
+    warnings: tuple[str, ...] = ()  # request-level warnings (the geometry boundary of the range)
+    band: tuple[float | None, float] | None = None  # µm; the excluded open interval of s (groove band, END_STEP
+    # applied; None as its lower end: one-sided, s_lo = 0), coated trapezoid pairs varied in s
+    phase8: bool = False  # coated, embedded or layered (`api.phase8_family`): its product analysis budget
+    cpw: bool = False  # family cpw: its product analysis budget (gcpw keeps the core-6 budget)
+    groove: tuple[float, float] | None = None  # µm; the exact groove band (s_lo, s_hi) (closed form; s_lo may be 0)
+    # Closed-form boundaries just beyond a range end that END_STEP stepped from (w_min, s_lo or s_hi):
+    # a target beyond Z at that end is approached by bisection toward the boundary (`_approach`); None elsewhere
+    lo_bound: float | None = None
+    hi_bound: float | None = None
+    search_s: float = 5.0  # the product search budget of the input's class (PRODUCT_SEARCH_S)
+    budget_class: str = "core-6"  # `api.budget_class`: the class's product analysis budget
+
+
+class _Plateau(Exception):
+    """The target lies outside the span of the range ends but within the estimate of the end ``x``."""
+
+    def __init__(self, x: float, z: float, est: float, why: str):
+        super().__init__(x)
+        self.x, self.z, self.est, self.why = x, z, est, why
+
+
+class _OutOfTime(Exception):
+    pass
+
+
+class _OutsideDomain(InvalidInputError):
+    """A search point beyond the geometry boundary w ≤ w_min (never reached: the range starts above it; a guard), or
+    inside the excluded groove band of s.
+
+    Kept as a raise: a morphed point skips `resolve`, and
+    at w ≤ w_min `with_values` gives w_top ≤ 0 and `trace_shape` builds the self-intersecting trapezoid without any
+    error, so without this guard such a point would not provably end in a project error type."""
+
+
+class _Unconverged(Exception):
+    """An inner evaluation that did not converge: it ends the search and is not used."""
+
+    def __init__(self, x: float, reason: str):
+        super().__init__(x, reason)
+        self.x, self.reason = x, reason
+
+
+def _request(stackup: dict, structure: dict) -> Request:
+    """Validate `structure.solve` for synthesis and resolve the fixed part of the geometry."""
+    d = require_dict(structure, "structure")
+    solve_ = require_dict(d.get("solve"), "structure.solve")
+    if solve_.get("mode") != "synthesize":
+        raise InvalidInputError("structure.solve.mode", "must be 'synthesize' for synthesize()")
+    check_keys(solve_, "structure.solve", {"mode", "target", "vary"}, {"range"})
+    target = require_dict(solve_["target"], "structure.solve.target")
+    check_keys(target, "structure.solve.target", set(), set(TARGETS))
+    if len(target) != 1:
+        raise InvalidInputError("structure.solve.target", "give exactly one of z0, zdiff, zodd")
+    name, = target
+    value = positive(target[name], f"structure.solve.target.{name}")
+    vary = one_of(solve_["vary"], "structure.solve.vary", ("w", "s"))
+    coupled = d.get("coupled", False)
+    if not isinstance(coupled, bool):
+        raise InvalidInputError("structure.coupled", "must be true or false")
+    if coupled:
+        if name == "z0":
+            raise InvalidInputError("structure.solve.target", "a pair takes zdiff or zodd, not z0")
+    else:
+        if name != "z0":
+            raise InvalidInputError("structure.solve.target", f"a single line takes z0, not {name}")
+        if vary != "w":
+            raise InvalidInputError("structure.solve.vary", "a single line varies w")
+    trapezoid = d.get("etch") is not None or (d.get("w_top") is not None and d.get("w_top") != d.get("w"))
+    if trapezoid and vary == "w" and d.get("etch") is None:
+        hint = ""
+        w, w_top = d.get("w"), d.get("w_top")
+        if isinstance(w, (int, float)) and isinstance(w_top, (int, float)) and w > w_top:
+            try:  # the etch factor of the given input, EF = 2t / (w − w_top)
+                t = resolve(validate_stackup(stackup), validate_structure(
+                    {**d, "w_top": None, "solve": {"mode": "analyze"}, "tolerances": None})).t
+                hint = f"; for the given w = {w:g} µm and w_top = {w_top:g} µm it is 2t / (w − w_top) = {2 * t / (w - w_top):.6g}"
+            except InvalidInputError:
+                hint = ""
+        raise InvalidInputError("structure.etch", "synthesizing w of a trapezoid needs the etch factor "
+                                "(structure.etch: {\"type\": \"etch_factor\", \"value\": EF}, EF = 2t / (w − w_top)): the "
+                                "given w is ignored, so w_top cannot fix the etch factor" + hint)
+    base = {**d, vary: 1.0, "solve": {"mode": "analyze"}}  # the varied value is ignored
+    tolerances = base.pop("tolerances", None)  # the band is that of the final geometry
+    stack = validate_stackup(stackup)
+    w_min = None
+    if trapezoid and vary == "w":  # resolve at a valid placeholder width: w_top > 0 needs w > 2t/EF
+        t = resolve(stack, validate_structure({**base, "etch": None})).t
+        w_min = 2 * t / float(d["etch"]["value"]) if t > 0 else None
+        if w_min is not None:
+            base[vary] = 2 * w_min  # placeholder only (ignored); the base-angle rule is checked by resolve
+    st = validate_structure({**base, "tolerances": tolerances})
+    try:
+        r = resolve(stack, st)
+    except InvalidInputError as exc:  # the s placeholder inside the groove band of a coated trapezoid pair: resolve
+        if vary != "s" or exc.path != "structure.s":  # above it (the band does not depend on s)
+            raise
+        r = resolve(stack, validate_structure({**base, "s": 1e9, "tolerances": tolerances}))  # 1e9 µm: a placeholder, not physical
+    if st.tolerances is not None:  # applicability now, before the search (the varied value is not known yet)
+        resolve_tolerances({k: v for k, v in st.tolerances.items() if k != vary}, r)
+    microstrip = r.h_top is None  # surface, coated, embedded (layered) microstrip: h is every slab below
+    dd = r.h if microstrip else r.h + r.t + r.h_top  # d of the default range's upper end
+    d_near = r.h if microstrip else min(r.h, r.h_top)  # the nearest plane: d of the default range's lower end
+    if "range" in solve_:
+        rng = solve_["range"]
+        if not isinstance(rng, (list, tuple)) or len(rng) != 2:
+            raise InvalidInputError("structure.solve.range", "must be [min, max] in µm")
+        lo, hi = (positive(v, f"structure.solve.range[{k}]") for k, v in enumerate(rng))
+        if not lo < hi:
+            raise InvalidInputError("structure.solve.range", "min must be below max")
+    else:
+        lo, hi = ig.RANGE_LO * d_near, ig.RANGE_HI * dd
+    warnings: tuple[str, ...] = ()
+    if w_min is not None and lo <= w_min:  # the geometry boundary
+        if hi <= w_min * END_STEP:
+            raise InvalidInputError("structure.solve.range", f"every w in [{lo:g}, {hi:g}] µm gives a top width ≤ 0 "
+                                    f"(or within the inward step of it) at the etch factor {d['etch']['value']:g} "
+                                    f"(w must exceed 2t/EF = {w_min:g} µm)")
+        warnings = (f"the range's lower end w = {lo:g} µm gives a top width ≤ 0 at the etch factor "
+                    f"{d['etch']['value']:g} (w ≤ 2t/EF = {w_min:g} µm); the search starts at w = {w_min * END_STEP:g} µm "
+                    "(geometry boundary)",)
+        lo = w_min * END_STEP
+    band = gb = None
+    if vary == "s" and (gb := groove_band(r)) is not None:  # the groove band: an excluded interval of s
+        band = (gb[0] / END_STEP if gb[0] > 0 else None, gb[1] * END_STEP)
+    lo_bound = w_min if w_min is not None and lo == w_min * END_STEP else None  # the closed-form boundary w_min
+    return Request(name, value, vary, lo, hi, base, r.family, _seed(r, name, value, vary), tolerances, w_min, warnings,
+                   band, phase8_family(r), r.family == "cpw", gb, lo_bound, search_s=PRODUCT_SEARCH_S[search_class(r)],
+                   budget_class=budget_class(r))
+
+
+def search_class(r) -> str:
+    """The product search budget class of a resolved input: `api.budget_class`."""
+    return budget_class(r)
+
+
+def _weighted_er(slabs, er: float) -> float:
+    """Thickness-weighted mean εr of a side's slabs (a labelled heuristic), or ``er`` for a single slab."""
+    if not slabs:
+        return er
+    return sum(d * e for d, e in slabs) / sum(d for d, _ in slabs)
+
+
+def _seed(r, name: str, target: float, vary: str) -> float | None:
+    """Closed-form seed in µm, or None (microstrip pairs varied in s: Newton step; no closed-form solution in the
+    seed range: range centre). Coated, embedded and layered (labelled heuristics): [HJ] (E. Hammerstad, Ø. Jensen,
+    "Accurate models for microstrip computer-aided design", IEEE MTT-S Int. Microwave Symp. Digest, 1980, 407–409)
+    with the thickness-weighted εr of the slabs below (the substrate εr for one slab); layered stripline: the
+    offset_sl heuristic with the thickness-weighted εr of each side. cpw / gcpw: [Wen] (C. P. Wen, "Coplanar
+    waveguide: a surface strip transmission line suitable for nonreciprocal gyromagnetic device applications",
+    IEEE Trans. MTT 17(12) (1969) 1087–1090) and [Simons] (R. N. Simons, *Coplanar Waveguide Circuits, Components,
+    and Systems*, Wiley–IEEE Press, 2001)."""
+    if r.g is not None:  # cpw / gcpw: [Wen] / [Simons] at the given g
+        if vary == "s":
+            return None
+        z = target if name == "z0" else (target / 2 if name == "zdiff" else target)
+        return ig.seed_w_coplanar(r.family == "gcpw", r.g, r.h, r.er_below, z)
+    if r.h_top is None:  # surface, coated, embedded microstrip
+        if vary == "s":
+            return None
+        z = target if name == "z0" else (target / 2 if name == "zdiff" else target)  # pair in w: Zdiff/2 ≈ Zodd
+        return ig.seed_w_microstrip(r.h, _weighted_er(r.below, r.er_below), z)
+    b, er = ig.offset_heuristic(r.h, r.t, r.h_top, _weighted_er(r.below, r.er_below), r.er_fill,
+                                _weighted_er(r.above, r.er_above))  # = (b, εr) when symmetric
+    if vary == "w":
+        z = target if name == "z0" else (target / 2 if name == "zdiff" else target)
+        return ig.seed_w_stripline(b, er, z)
+    z_diff = target if name == "zdiff" else 2 * target
+    return ig.seed_s_stripline_pair(r.w, b, er, z_diff)
+
+
+@dataclass
+class _Search:
+    stackup: dict
+    req: Request
+    budget: dict  # caller's max_nodes / max_iterations
+    deadline: float  # perf_counter time at which the budget runs out
+    base: tuple[float, Solved] | None = None  # last fresh analysis (x, solved) whose band part is morphed
+    fresh_count: int = 0
+    morphed_count: int = 0
+    records: list = field(default_factory=list)  # (x, Z, est)
+    # Converged fresh analyses of this search, keyed on the exact evaluation point; a point evaluated fresh again
+    # reuses its analysis (and its solved parts as the morphing base) instead of a second identical analysis. One
+    # search = one synthesize() call; unconverged analyses are never stored.
+    reused: dict[float, tuple[Solved, float, float]] = field(default_factory=dict)
+    mover: Mover | None = None  # moves the base's mesh (`synth.mover`: breakpoints for core-6, the line map else)
+    # k of the inner budget: a fresh inner analysis gets min(family budget·k, remaining),
+    # k = max(1, the caller's search budget / the default one); 1 at default settings (the family budget exactly)
+    inner_scale: float = 1.0
+
+    @property
+    def output(self) -> str:
+        return TARGETS[self.req.name]
+
+    def at(self, x: float) -> dict:
+        return {**self.req.structure, self.req.vary: x}
+
+    def remaining(self) -> float:
+        return self.deadline - time.perf_counter()
+
+    def _check_time(self) -> None:
+        if self.remaining() <= 0:
+            raise _OutOfTime
+
+    def fresh(self, x: float) -> tuple[float, float]:
+        """A fresh `analyze()` at the inner preset; it becomes the morphing base. A point already analysed fresh
+        in this search reuses that analysis: the same input gives the same result, so nothing is solved."""
+        if x in self.reused:
+            solved, z, est = self.reused[x]
+            self._set_base(x, solved)
+            logger.debug("synthesis: %s = %.6g µm analysed before in this search; its analysis reused", self.req.vary, x)
+            return self.record(x, z, est)
+        self._check_time()
+        default = inner_time_s(self.req.phase8, self.req.cpw, self.req.budget_class)  # the family's product budget
+        inner = default * self.inner_scale  # × k; k = 1.0 leaves it exact
+        solved = solve(self.stackup, self.at(x),
+                       {"preset": INNER_PRESET, "budget": {**self.budget, "time_s": min(inner, self.remaining())}},
+                       odd_only=self.req.name != "z0")  # Zdiff, Zodd: the odd half alone
+        self.fresh_count += 1
+        q = solved.result["quality"]
+        if not q["converged"]:  # never a data point, bracket point or range end
+            raise _Unconverged(x, "; ".join(q["warnings"]) or "not converged")
+        self._set_base(x, solved)  # full-domain runs are not morphed
+        r = solved.result
+        z, est = r["outputs"][self.output], r["quality"]["est_error_by_output"][self.output]
+        logger.debug("synthesis: fresh analysis %s = %.6g µm: %s = %.6g Ω", self.req.vary, x, self.output, z)
+        self.reused[x] = (solved, z, est)
+        return self.record(x, z, est)
+
+    def _set_base(self, x: float, solved: Solved) -> None:
+        kind, part = solved.parts[0]
+        if kind in ("line", "odd"):
+            self.base = (x, solved)
+            self.mover = Mover(part.run.mesh, part.problem, solved.geometry, kind, part.margin)
+        else:
+            self.base, self.mover = None, None
+
+    def record(self, x: float, z: float, est: float) -> tuple[float, float]:
+        self.records.append((x, z, est))
+        return z, est
+
+    def morphed(self, x: float) -> tuple[float, float] | None:
+        """Z and its estimate on the base mesh moved to ``x``; None when a fresh analysis is needed."""
+        if self.base is None:
+            return None
+        self._check_time()
+        _, solved = self.base
+        kind, part = solved.parts[0]
+        g0 = solved.geometry
+        g1 = with_values(g0, **{self.req.vary: x * _UM})  # a trapezoid keeps its etch factor
+        problem1 = half_problem(g1, kind, part.margin)
+        m = self.mover.morph(g1, part.margin, remesh=lambda: None, problem1=problem1)
+        if not m.morphed:
+            logger.info("synthesis: %s = %.6g µm not morphed (%s); fresh analysis", self.req.vary, x, m.reason)
+            return None
+        p = PRESET_VALUES[INNER_PRESET]
+        s = AdaptSettings(order=p.order, estimator="residual", strategy="bisect", theta=p.theta, safety=p.safety,
+                          err_tol=p.err_tol, param_tol=p.param_tol)
+        lvl = evaluate_fixed(m.mesh, problem1, s, lambda mesh: dirichlet_wall_capacitances(mesh, problem1, p.order))
+        est = lvl.est["z0"]  # the half has one signal net: Z0 of the line half, Zodd of the odd half
+        if est > p.err_tol:
+            logger.info("synthesis: estimate %.2e on the moved mesh exceeds err_tol %.1e; fresh analysis", est, p.err_tol)
+            return None
+        z = _z(kind, float(lvl.c_reported[0, 0]), float(lvl.c0_reported[0, 0]), self.req.name)
+        self.morphed_count += 1
+        return self.record(x, z, est)
+
+    def g(self, x: float) -> float:
+        """Z(x) − target at the inner preset (morphed when possible, else fresh). Every point, morphed or fresh, is
+        checked against the geometry boundary first (morphed points skip `resolve`)."""
+        if self.req.w_min is not None and x <= self.req.w_min:
+            raise _OutsideDomain("structure.w", f"w = {x:g} µm gives a top width ≤ 0 (w ≤ 2t/EF = {self.req.w_min:g} µm)")
+        if self.req.groove is not None and self.req.groove[0] < x < self.req.groove[1]:  # the exact groove band
+            raise _OutsideDomain("structure.s", f"s = {x:g} µm lies in the excluded band of s "
+                                 f"({_band_text(self.req.groove)}), where the facing mask coatings leave an air "
+                                 f"groove below 40°")
+        r = self.morphed(x)
+        z, _ = r if r is not None else self.fresh(x)
+        return z - self.req.target
+
+    def dlnz_ds(self) -> float:
+        """d ln Z / ds on the base mesh by the shape derivative; per µm."""
+        x0, solved = self.base
+        kind, part = solved.parts[0]
+        g0 = solved.geometry
+        dv = REL_STEP * x0
+
+        def moved(delta: float):
+            return self.mover.move(with_values(g0, s=(x0 + delta) * _UM), part.margin)
+
+        return dlnz_dp(part.run.mesh, part.problem, moved, dv, PRESET_VALUES[INNER_PRESET].order)
+
+
+def inner_time_s(phase8: bool, cpw: bool = False, budget_class: str | None = None) -> float:
+    """The analysis budget of a fresh inner analysis: the input family's product budget (per budget class)."""
+    return resolve_settings({"preset": INNER_PRESET}, phase8=phase8, cpw=cpw,
+                            budget_class=budget_class)[0]["budget"]["time_s"]
+
+
+def _band_text(band: tuple[float | None, float]) -> str:
+    a, b = band
+    return f"s < {b:g} µm" if a is None else f"{a:g} µm < s < {b:g} µm"
+
+
+def _exclude_band(search: "_Search", warnings: list[str]) -> None:
+    """Restrict the range of s to one side of the groove band: Zdiff rises with s, so
+    a target ≤ Z(a) is searched on [lo, a], a target ≥ Z(b) on [b, hi]; between them it is unreachable. One-sided
+    (a None, s_lo = 0): the search starts at b. Changes ``search.req``."""
+    req = search.req
+    a, b = req.band
+    s_lo, s_hi = req.groove
+    lo, hi = req.lo, req.hi
+    if hi <= s_lo or lo >= s_hi:
+        return  # the exact band lies outside the range
+    text = (f"the facing mask coatings of this trapezoid pair leave an air groove below 40° for {_band_text(req.band)}"
+            " (the excluded band of s, widened by the inward step at the geometry boundary); ")
+    # A side of the band exists where the range reaches beyond the exact end; its stepped end is the END_STEP end, or
+    # the range end itself when that lies between the stepped and the exact end (that zone is reachable and is
+    # approached from there).
+    below = a is not None and lo < s_lo
+    above = hi > s_hi
+    if not below and not above:
+        raise InvalidInputError("structure.solve.range", text + f"every s in [{lo:g}, {hi:g}] µm lies in it")
+    if below:
+        a = max(a, lo)
+    if above:
+        b = min(b, hi)
+    if not below:  # the band covers the lower end: start above it
+        warnings.append(text + f"the search starts at s = {b:g} µm (geometry boundary)")
+        search.req = replace(req, lo=b, lo_bound=s_hi)
+        return
+    if not above:  # the band covers the upper end: end below it
+        warnings.append(text + f"the search ends at s = {a:g} µm (geometry boundary)")
+        search.req = replace(req, hi=a, hi_bound=s_lo)
+        return
+    fa = search.g(a)  # the band lies inside the range: pick the side by Z at its stepped ends
+    if fa >= 0:
+        warnings.append(text + f"the target is reached below it; the search range is [{lo:g}, {a:g}] µm")
+        search.req = replace(req, hi=a, hi_bound=req.groove[0])
+        return
+    fb = search.g(b)
+    if fb <= 0:
+        warnings.append(text + f"the target is reached above it; the search range is [{b:g}, {hi:g}] µm")
+        search.req = replace(req, lo=b, lo_bound=req.groove[1])
+        return
+    # The target lies between Z at the stepped ends: approach the exact ends from both sides.
+    found = _approach(search, a, fa, req.groove[0], warnings)
+    if found is not None and found[0] == "bracket":
+        x = found[1]
+        warnings.append(text + f"the target is reached below it, approached to s = {x:g} µm; the search range is "
+                        f"[{lo:g}, {x:g}] µm")
+        search.req = replace(req, hi=x)
+        return
+    a, fa = found[1], found[2]
+    found = _approach(search, b, fb, req.groove[1], warnings)
+    if found[0] == "bracket":
+        x = found[1]
+        warnings.append(text + f"the target is reached above it, approached to s = {x:g} µm; the search range is "
+                        f"[{x:g}, {hi:g}] µm")
+        search.req = replace(req, lo=x)
+        return
+    b, fb = found[1], found[2]
+    za, zb = fa + req.target, fb + req.target
+    raise TargetUnreachableError(
+        f"target {req.name} = {req.target:g} Ω lies in the gap of {req.name} = {za:.6g} … {zb:.6g} Ω left by the "
+        f"excluded band {_band_text(req.band)} (an air groove below 40° between the facing mask coatings, outside "
+        f"the supported domain; s approached to {a:g} and {b:g} µm). Ways out: a target ≤ {za:.6g} Ω (s ≤ {a:g} µm) or ≥ {zb:.6g} "
+        f"Ω (s ≥ {b:g} µm), or a mask with between_traces above the groove apex", reachable=(za, zb))
+
+
+def _approach(search: _Search, end: float, f_end: float, bound: float, warnings: list[str],
+              ev=None) -> tuple:
+    """Bisect in log space from a range end that END_STEP stepped from a closed-form boundary (w_min, s_lo, s_hi)
+    toward that boundary, at most END_STEPS times, never evaluating the boundary itself, while the target lies
+    beyond Z at the current end. Returns ("bracket", x, g(x), x_prev, g(x_prev)) at the first point with a sign
+    change against the previous point (the closest analysed point before it), ("end", x, g(x)) with x the closest
+    analysed point otherwise (the effective end), or
+    ("mesh", x, g(x)) when a point did not mesh (a meshing boundary; ``ev`` returns None for it, and the
+    effective end is the closest analysed point). ``ev`` defaults to ``search.g``."""
+    if ev is None:
+        def ev(x: float) -> float | None:  # the band's approach (`_exclude_band`): a MeshError ends it
+            try:
+                return search.g(x)
+            except MeshError as exc:
+                warnings.append(f"{search.req.vary} = {x:g} µm could not be meshed ({exc}); the approach toward "
+                                f"{bound:g} µm stopped at {x_end:g} µm (meshing boundary)")
+                return None
+    x_end, f = end, f_end
+    for _ in range(END_STEPS):
+        x = math.sqrt(x_end * bound) if bound > 0 else x_end / END_STEP  # s_lo = 0: no log midpoint (never used)
+        fx = ev(x)
+        if fx is None:
+            return ("mesh", x_end, f)
+        if fx * f <= 0:
+            return ("bracket", x, fx, x_end, f)
+        x_end, f = x, fx
+    logger.info("synthesis: %s approached to %g µm (boundary %g µm); the target lies beyond", search.req.vary, x_end,
+                bound)
+    return ("end", x_end, f)
+
+
+def _z(kind: str, c: float, c0: float, name: str) -> float:
+    """The target quantity from a half's reported C and C0 (F/m): Z0 = 1/(c0·√(C·C0)) with C = 2·C_half for a
+    line half; Zodd = 1/(c0·√(C_odd·C0_odd)) for the odd half, Zdiff = 2·Zodd."""
+    if kind == "line":
+        return 1.0 / (C_LIGHT * math.sqrt(4 * c * c0))
+    z_odd = 1.0 / (C_LIGHT * math.sqrt(c * c0))
+    return 2 * z_odd if name == "zdiff" else z_odd
+
+
+def _start(search: _Search) -> tuple[float, float | None, list[str]]:
+    """(x0, reported seed, warnings): the closed-form seed, the Newton step, or the range centre."""
+    req, warnings = search.req, []
+    if req.family in ("surface_ms", "coated_ms", "embedded_ms", "cpw", "gcpw") and req.vary == "s":
+        s0 = min(max(float(req.structure["w"]), req.lo), req.hi)  # s = w, inside the range
+        z0, _ = search.fresh(s0)
+        if search.base is not None:
+            dz_ds = z0 * search.dlnz_ds()
+            if dz_ds > 0:
+                s1 = ig.newton_step_ln_s(s0, z0, dz_ds, req.target)
+                return min(max(s1, req.lo), req.hi), s1, warnings
+            warnings.append(f"Newton step skipped: dZ/ds = {dz_ds:.3g} Ω/µm at s = {s0:g} µm is not positive")
+        return s0, None, warnings
+    if req.seed is not None:
+        return min(max(req.seed, req.lo), req.hi), req.seed, warnings
+    logger.info("synthesis: no closed-form seed reaches the target; starting at the range centre")
+    return math.sqrt(req.lo * req.hi), None, warnings
+
+
+def _seed_first(search: _Search, x0: float, a: float, b: float) -> bool:
+    """Whether to analyse the seed x0 before the first bracket points a = x0·(1 − BRACKET_STEP) and
+    b = x0·(1 + BRACKET_STEP). True only when x0 is not yet analysed in this
+    search, the inner analysis gives a symmetry half (the morph base), and the existing morph-range check, evaluated
+    on the geometry before any analysis (`mover.predicted_move`), keeps both moves x0 → a and x0 → b within
+    `MAX_MOVE`. The check uses the inner preset's first box margin (open families; the closed side margin for
+    striplines): the analysis can only grow the box, which shrinks the outer intervals' relative change, so the check
+    is conservative. Otherwise the default path (a and b first). With both moves in range this path needs no more
+    fresh analyses than the default one; a morph refused after the move (angles or estimate) still falls back to a
+    fresh analysis and can add one."""
+    if getattr(search, "stackup", None) is None:  # a search without inputs (a stub with no stackup):
+        return False  # the default path
+    if any(x == x0 for x, _, _ in search.records):
+        return False
+    p = PRESET_VALUES[INNER_PRESET]
+    try:
+        r = resolve(validate_stackup(search.stackup), validate_structure(search.at(x0)))
+    except InvalidInputError:
+        return False
+    g0 = resolved_si(r)
+    if isinstance(g0, StriplineSI):
+        margin = stripline_meshing(g0, p)[0]
+        full = build_stripline(g0, margin, "neumann")
+    else:
+        margin = microstrip_meshing(g0, p)[0]
+        full = (build_coplanar if isinstance(g0, CoplanarSI) else build_microstrip)(g0, margin, margin)
+    if not (p.symmetry and mirror_symmetric(full)):
+        return False  # no symmetry half: no morph base, so x0 first would add a fresh analysis
+    kind = "line" if r.s is None else "odd"
+    for x in (a, b):
+        if x != x0 and predicted_move(g0, with_values(g0, **{search.req.vary: x * _UM}), kind, margin) > MAX_MOVE:
+            return False
+    return True
+
+
+def _bracket(search: _Search, x0: float, warnings: list[str]) -> tuple[float, float, float, float]:
+    """(a, g(a), b, g(b)) with a sign change, by expansion from x0 with lazy reachability; raises
+    TargetUnreachableError when the target lies outside the span of Z at the two (effective) range ends. A bracket
+    found only between points that the expansion did not evaluate one after the other (after both range ends)
+    means the computed Z is not monotone there; physically it is, so that flags noise and a
+    warning naming the points is appended to ``warnings``.
+
+    Meshing limits: a point whose analysis raises MeshError (a range end or an expansion
+    point) is a meshing boundary on its side of x0; the effective end on that side is the nearest point analysed
+    so far towards the interior, or, when there is none yet, the first analysable value stepped inward from the
+    failing point (×END_STEP, at most END_STEPS steps; the MeshError is raised when none is). A warning names
+    the failing value and the effective end; a TargetUnreachableError reports the effective range and says that
+    it was limited by meshing."""
+    req = search.req
+    lo, hi = req.lo, req.hi
+    failed: dict[str, tuple[float, MeshError]] = {}  # side → (failing value nearest the interior, its error)
+
+    f0 = None  # g(x0) when the seed was analysed first (`_seed_first`)
+
+    def ev(x: float) -> float | None:
+        """g(x), or None when x cannot be meshed (then recorded as a boundary on its side)."""
+        if x == x0 and f0 is not None:
+            return f0
+        try:
+            return search.g(x)
+        except MeshError as exc:
+            side = "lower" if x < x0 else "upper"
+            if side not in failed or (x > failed[side][0] if side == "lower" else x < failed[side][0]):
+                failed[side] = (x, exc)
+            return None
+
+    def boundary(side: str) -> tuple[float, float]:
+        """(effective end, g there) on ``side`` after a MeshError; updates lo or hi and appends the warning."""
+        nonlocal lo, hi
+        x_fail, exc = failed[side]
+        good = [x for x, _, _ in search.records if (x > x_fail if side == "lower" else x < x_fail)]
+        if good:
+            x = min(good) if side == "lower" else max(good)
+            f = next(z for x_, z, _ in search.records if x_ == x) - req.target
+        else:
+            for k in range(1, END_STEPS + 1):
+                x = x_fail * END_STEP ** k if side == "lower" else x_fail / END_STEP ** k
+                try:
+                    f = search.g(x)
+                    break
+                except MeshError:
+                    continue
+            else:
+                raise exc
+        warnings.append(f"{req.vary} = {x_fail:g} µm could not be meshed ({exc}); the search used {x:g} µm as the "
+                        f"effective {side} range end (meshing boundary)")
+        logger.warning("synthesis: %s", warnings[-1])
+        if side == "lower":
+            lo = x
+        else:
+            hi = x
+        return x, f
+
+    a, b = max(x0 * (1 - BRACKET_STEP), lo), min(x0 * (1 + BRACKET_STEP), hi)
+    base0 = None
+    if _seed_first(search, x0, a, b):  # x0 is the morph base of both first bracket points
+        try:
+            f0 = search.g(x0)
+            base0 = (search.base, search.mover)
+        except MeshError:  # no boundary (x0 is on neither side): the default path
+            f0 = None
+    fa = ev(a)
+    if base0 is not None and search.base is not base0[0]:  # a fell back to a fresh analysis (its morph refused by
+        search.base, search.mover = base0  # its angles or estimate): b is still moved from x0, not 22 % from a
+    fb = ev(b)
+    if fa is None:
+        a, fa = boundary("lower")
+    if fb is None and a > b:  # both first points failed and the lower boundary stepped past b: b is below it too
+        failed["lower"] = (b, failed.pop("upper")[1])
+        b, fb = a, fa
+    elif fb is None:
+        b, fb = boundary("upper")
+    rising = req.vary == "s"  # Z falls with w; Zdiff and Zodd rise with s (monotone in both)
+    while fa * fb > 0:
+        if (fb < 0) == rising:  # the target needs a larger x
+            if b >= hi:
+                break
+            a, fa = b, fb
+            b = min(b * EXPAND, hi)
+            fb = ev(b)
+            if fb is None:
+                b, fb = boundary("upper")
+        else:
+            if a <= lo:
+                break
+            b, fb = a, fa
+            a = max(a / EXPAND, lo)
+            fa = ev(a)
+            if fa is None:
+                a, fa = boundary("lower")
+    if fa * fb <= 0:
+        return a, fa, b, fb
+    # A range end stepped from a closed-form boundary was reached with the target beyond it: approach the boundary
+    # by bisection; the effective end is the closest analysed point.
+    approached = None
+    if (fb < 0) == rising and b >= hi and hi == req.hi and req.hi_bound is not None:
+        kind, x, fx, *prev = _approach(search, b, fb, req.hi_bound, warnings, ev)
+        if kind == "bracket":
+            return prev[0], prev[1], x, fx
+        if kind == "mesh":
+            boundary("upper")
+        hi, approached = x, ("upper", req.hi_bound)
+    elif (fb < 0) != rising and a <= lo and lo == req.lo and req.lo_bound is not None:
+        kind, x, fx, *prev = _approach(search, a, fa, req.lo_bound, warnings, ev)
+        if kind == "bracket":
+            return x, fx, prev[0], prev[1]
+        if kind == "mesh":
+            boundary("lower")
+        lo, approached = x, ("lower", req.lo_bound)
+    # A range end was reached without a sign change: analyse the other end too (lazy reachability).
+    for side in ("lower", "upper"):
+        end = lo if side == "lower" else hi
+        if not any(x == end for x, _, _ in search.records) and ev(end) is None:
+            boundary(side)
+    pts = sorted(rec for rec in search.records if lo <= rec[0] <= hi)
+    for (x1, z1, _), (x2, z2, _) in zip(pts, pts[1:]):  # a sign change anywhere (non-monotone Z_h)
+        if (z1 - req.target) * (z2 - req.target) <= 0 and x1 < x2:
+            warnings.append(f"computed {req.name} is not monotone in {req.vary}: the sign change lies between "
+                            f"{req.vary} = {x1:g} µm ({z1:.6g} Ω) and {x2:g} µm ({z2:.6g} Ω), found only after both "
+                            f"range ends were analysed (noise in the computed values)")
+            logger.warning("synthesis: %s", warnings[-1])
+            return x1, z1 - req.target, x2, z2 - req.target
+    ends = [rec for rec in pts if rec[0] in (lo, hi)]
+    zs = [z for _, z, _ in ends]
+    span = (min(zs), max(zs))
+    near = [(abs(z - req.target), x, z, est) for x, z, est in ends if abs(z - req.target) <= est * z]
+    why = ""
+    if approached is not None:
+        why += (f"; the {approached[0]} end was approached by bisection toward the geometry boundary "
+                f"{req.vary} = {approached[1]:g} µm")
+    if failed:
+        why += "; the range was limited by meshing (" + ", ".join(
+            f"{req.vary} = {x:g} µm could not be meshed" for x, _ in failed.values()) + ")"
+    if near:  # within the end's estimate: the plateau answer
+        _, x, z, est = min(near)
+        raise _Plateau(x, z, est, why)
+    raise TargetUnreachableError(
+        f"target {req.name} = {req.target:g} Ω is outside the reachable range of {req.vary} in [{lo:g}, {hi:g}] µm "
+        f"({INNER_PRESET}){why}", reachable=span)
+
+
+def synthesize(stackup: dict, structure: dict, settings: dict | None = None, *, laminates: dict | None = None) -> dict:
+    """Find w (single line, target z0) or s or w (pair, target zdiff or zodd) for a target impedance.
+
+    Returns the full `analyze()` result of the synthesized geometry at the requested preset with the
+    `synthesis` block. Raises InvalidInputError, UnsupportedStructureError,
+    TargetUnreachableError (with the reachable range), MeshError or SolverError. A budget or `maxiter` that runs
+    out is not an error: `synthesis.converged = false` with a warning. The native libraries are loaded before the
+    clock starts (`cuzo.mesh.prepare`), as in `analyze`. ``laminates`` is a laminate record (`cuzo.laminates.load`):
+    synthesis does not accept a laminate-library material, and its refusal then states the record's printed values.
+    """
+    prepare()
+    t0 = time.perf_counter()
+    refuse_reference(stackup, SYNTHESIS_REFUSAL, laminates)  # synthesis is lossless
+    resolved, _ = resolve_settings(settings)
+    req = _request(stackup, structure)
+    if req.phase8 or req.cpw:  # the family's analysis budget: the final reserve and the total
+        resolved, _ = resolve_settings(settings, phase8=req.phase8, cpw=req.cpw, budget_class=req.budget_class)
+    p_final = resolve_settings({"preset": resolved["preset"]}, phase8=req.phase8, cpw=req.cpw,
+                               budget_class=req.budget_class)[0]["budget"]["time_s"]  # the final analysis's reserve
+    caller_budget = (settings or {}).get("budget") or {}
+    # the default search budget: per family at product, SEARCH_BUDGET_S at fine
+    search_s = req.search_s if resolved["preset"] == "product" else SEARCH_BUDGET_S[resolved["preset"]]
+    if caller_budget.get("time_s") is None:
+        resolved["budget"]["time_s"] = search_s + p_final  # TIME_BUDGET_S for core-6
+    total = resolved["budget"]["time_s"]
+    reserve = total * p_final / (search_s + p_final)  # default proportion
+    if req.tolerances is not None:  # the final analysis's band budget (its default when not given)
+        resolved = with_band_default(resolved)
+    digest = input_hash(stackup, structure, resolved)
+    budget = {k: resolved["budget"][k] for k in ("max_nodes", "max_iterations")}
+    # k = the caller's search budget / the default one = total / the default total (the default proportion), ≥ 1
+    inner_scale = max(1.0, total / (search_s + p_final))
+    search = _Search(stackup, req, budget, t0 + total - reserve, inner_scale=inner_scale)
+    warnings: list[str] = list(req.warnings)
+    converged, iterations, x0, seed, bracket = True, 0, None, None, None
+    try:
+        if req.band is not None:
+            _exclude_band(search, warnings)
+            req = search.req
+        x0, seed, start_warnings = _start(search)
+        warnings += start_warnings
+        a, fa, b, fb = _bracket(search, x0, warnings)
+        bracket = [a, b]
+        if fa == 0 or fb == 0:
+            x = a if fa == 0 else b
+        else:
+            x, info = brentq(search.g, a, b, xtol=ROOT_XTOL * min(a, b), maxiter=MAXITER, full_output=True, disp=False)
+            iterations = info.iterations
+            if not info.converged:
+                converged = False
+                warnings.append(f"root search stopped at maxiter ({MAXITER}) before xtol was met")
+    except _Plateau as p:  # the range end within its estimate of the target, returned as converged
+        x = p.x
+        warnings.append(f"target {req.name} = {req.target:g} Ω lies beyond the plateau of {req.name} in {req.vary} "
+                        f"(range [{req.lo:g}, {req.hi:g}] µm): the range end {req.vary} = {x:g} µm gives {p.z:.6g} Ω "
+                        f"({INNER_PRESET}), within its estimate ({p.est * p.z:.3g} Ω) of the target, so that end is "
+                        f"returned (plateau answer){p.why}")
+        logger.warning("synthesis: %s", warnings[-1])
+    except (_OutOfTime, _Unconverged) as exc:
+        converged = False
+        if isinstance(exc, _Unconverged):
+            warnings.append(f"the inner evaluation at {req.vary} = {exc.x:g} µm did not converge ({exc.reason}); it is "
+                            "not used, the search stopped there and the final analysis uses the closest valid point")
+        else:
+            warnings.append(f"time budget of the search ({total - reserve:g} s: {total:g} s less the {reserve:g} s "
+                            "reserved for the final analysis) exhausted; the final analysis uses the best point found")
+        logger.warning("synthesis: %s", warnings[-1])
+        if search.records:
+            lo_b, hi_b = bracket if bracket is not None else (req.lo, req.hi)
+            inside = [rec for rec in search.records if lo_b <= rec[0] <= hi_b] or search.records
+            x = min(inside, key=lambda rec: abs(rec[1] - req.target))[0]
+        else:  # no analysis fitted into the budget: the starting point
+            x = x0 if x0 is not None else min(max(req.seed or math.sqrt(req.lo * req.hi), req.lo), req.hi)
+            if req.groove is not None and req.groove[0] < x < req.groove[1]:
+                x = req.band[1]  # never a final geometry inside the groove band
+    band_budget = {"band_time_s": resolved["budget"]["band_time_s"]} if "band_time_s" in resolved["budget"] else {}
+    final_settings = {"preset": resolved["preset"], "budget": {**budget, "time_s": reserve, **band_budget}}
+    final_structure = search.at(x) if req.tolerances is None else {**search.at(x), "tolerances": req.tolerances}
+    final = solve(stackup, final_structure, final_settings).result
+    achieved = final["outputs"][TARGETS[req.name]]
+    logger.debug("synthesis: %s = %.6g µm, %s %.6g Ω, %d fresh + %d morphed evaluations, %d Brent iterations, %.3f s",
+                 req.vary, x, req.name, achieved, search.fresh_count, search.morphed_count, iterations,
+                 time.perf_counter() - t0)
+    return {
+        **final,
+        "input_hash": digest,
+        "settings": resolved,
+        "synthesis": {
+            "varied": req.vary,
+            "value": x,
+            "target": {req.name: req.target},
+            "achieved": achieved,
+            "deviation": (achieved - req.target) / req.target,
+            "root_tol": ROOT_XTOL,
+            "iterations": iterations,
+            "evaluations": search.fresh_count + search.morphed_count,
+            "seed": seed,
+            "bracket": bracket,
+            "converged": converged,
+            "warnings": warnings,
+        },
+    }
+

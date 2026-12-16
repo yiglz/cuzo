@@ -1,0 +1,68 @@
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cuzo"
+version = "1.2.4"
+description = "2D quasi-static field solver for PCB transmission-line cross-sections"
+readme = "README.md"
+authors = [{ name = "Yiğit Gölebatmaz" }]
+# This project's licence (the text in LICENSE): an SPDX expression (PEP 639), accepted by setuptools since 77.0.0;
+# LICENSE is picked up by setuptools' default license-files patterns.
+license = "GPL-3.0-or-later"
+requires-python = ">=3.12,<3.13"
+# Exact pins, resolved on Python 3.12.10. gmsh is pinned exactly because the regression files compare meshes and results
+# bit for bit.
+dependencies = [
+    "numpy==2.5.4",
+    "scipy==1.18.1",
+    "gmsh==4.15.2",
+    # numba and llvmlite: the compiled mesh-size callback (cuzo.mesh.slot_numba)
+    "numba==0.68.1",
+    "llvmlite==0.50.0",
+    # BLAS threads limited to one around the conductor-loss call.
+    "threadpoolctl==3.8.0",
+]
+
+[project.urls]
+Repository = "https://github.com/yiglz/cuzo"
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.1.1",
+    "mpmath==1.4.1",
+    # Report plots only; exact pins with the packages matplotlib pulls in, resolved on Python 3.12.10.
+    "matplotlib==3.11.2",
+    "contourpy==1.4.0",
+    "cycler==0.12.1",
+    "fonttools==4.68.0",
+    "kiwisolver==1.5.1",
+    "pillow==13.0.0",
+    "pyparsing==3.3.3",
+    "python-dateutil==4.0.0",
+    "tzdata==2026.6",
+    # pytest's own dependencies and matplotlib's packaging, pinned exactly; the same on Windows and in the Docker image.
+    "iniconfig==2.3.1",
+    "packaging==26.3",
+    "pluggy==1.7.0",
+    "pygments==2.21.0",
+    "colorama==0.4.6; sys_platform == 'win32'",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--strict-markers", "-ra"]
+# Test tiers; each test's marker is applied from its folder.
+markers = [
+    "unit: fast tests (< 60 s total), every change",
+    "analytic: exact and measured references",
+    "reference: the reference archive, its reports and mesh checks",
+    "gref: the reference-archive gates; before a release and after a change to presets, estimator, mesh or open box",
+    "synth: synthesis and tolerance gates; before a release and after a change to synthesis, tolerance analysis or presets",
+    "perf: timing protocol; on request only, on an idle PC",
+    "band_default: the test reads the default tolerance-band budget from the resolved settings (exempt from the conftest band guard)",
+]
