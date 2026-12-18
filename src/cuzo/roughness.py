@@ -563,10 +563,6 @@ LOW_BAND_T_OVER_DELTA = 3.0  # `low_band`: t/δ ≤ 3 on the trace's drawn thick
 NOT_MONOTONE = ("roughness: the moves are not monotone in frequency over this call's points, so each point was solved on its "
                 "own displaced section (no interpolation)")
 BISECT_FAILED = "roughness: the midpoint section's frequency could not be found within {n} halvings"
-# EXTRAPOLATE: no code path emits it (the sections are the call's lowest and highest points, so with a monotone move no
-# point lies outside their span); the constant stays defined
-EXTRAPOLATE = ("roughness: a point's move lies outside the three sections' span, so the points were solved on their own "
-               "displaced sections (no interpolation)")
 STOPPED = ("conductor loss: the time budget of {budget:g} s ran out after {done} of {n} frequency points of the rough "
            "conductor loss; the remaining points were not computed")
 

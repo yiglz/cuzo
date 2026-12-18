@@ -32,15 +32,17 @@ def _breakpoints(g, margin: float):
     return morph_breakpoints(g, margin, None if isinstance(g, StriplineSI) else margin)  # open boxes: top = side
 
 
-def predicted_move(g0, g1, kind: str, margin: float) -> float:
+def predicted_move(g0, g1, kind: str, margin: float, margin1: float | None = None) -> float:
     """The relative move `Mover.morph` checks against `MAX_MOVE` when a mesh of ``g0`` (part ``kind``, box or side
-    margin ``margin``) is moved to ``g1``, from the geometry alone, before any analysis: the
+    margin ``margin``) is moved to ``g1`` (margin ``margin1``, by default the same), from the geometry alone, before any
+    analysis: the
     breakpoint rule (`relative_move`) or the line map's rule on the anchor stand-in (`line_move_before_meshing`);
     inf when the shapes cannot be mapped (a topology change)."""
+    margin1 = margin if margin1 is None else margin1
     try:
         if not uses_line_map(g0):
-            return relative_move(_breakpoints(g0, margin), _breakpoints(g1, margin))
-        return line_move_before_meshing(half_problem(g0, kind, margin), half_problem(g1, kind, margin))
+            return relative_move(_breakpoints(g0, margin), _breakpoints(g1, margin1))
+        return line_move_before_meshing(half_problem(g0, kind, margin), half_problem(g1, kind, margin1))
     except (TopologyChange, ValueError):
         return math.inf
 

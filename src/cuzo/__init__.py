@@ -16,12 +16,14 @@
 
 """cuzo: 2D quasi-static field solver for PCB transmission-line cross-sections.
 
-Public API: `analyze` and `synthesize`.
+Public API: `analyze`, `synthesize`, `sweep` and `field_map`.
 """
 
-__version__ = "1.2.4"
+__version__ = "1.3.0"
 
 from cuzo.api import analyze  # noqa: E402  (needs __version__ defined first)
+from cuzo.field import field_map  # noqa: E402
 from cuzo.synth.root import synthesize  # noqa: E402
+from cuzo.synth.sweep import sweep  # noqa: E402
 
-__all__ = ["__version__", "analyze", "synthesize"]
+__all__ = ["__version__", "analyze", "synthesize", "sweep", "field_map"]

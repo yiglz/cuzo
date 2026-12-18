@@ -243,15 +243,6 @@ def replace_truncation(level: Level, rel: dict[str, tuple[float, float]], source
     level.trunc_source = source
 
 
-def restore_halfgap(level: Level, source: str) -> None:
-    """Put the half-gap back as the truncation part (after a hook replaced it)."""
-    if level.trunc_halfgap is not None:
-        level.trunc = dict(level.trunc_halfgap)
-        level.rel_trunc = level.rel_trunc_halfgap
-        level.est = {k: level.est_disc[k] + level.trunc[k] for k in level.est_disc}
-    level.trunc_source = source
-
-
 def adapt(problem: Problem2D, initial: MeshSettings, s: AdaptSettings, mesh: Mesh | None = None,
           bracket: Callable[[Mesh], tuple[np.ndarray, np.ndarray]] | None = None,
           truncation: TruncationHook | None = None, mesh_cache: MeshCache | None = None) -> AdaptResult:

@@ -9,8 +9,10 @@ cuzo is a 2D quasi-static field solver for PCB transmission-line cross-sections.
 - A loss budget at every frequency: dielectric, smooth conductor and roughness, in Np/m and dB/m.
 - Conductor roughness per copper face with the gradient model.
 - A constant or a wideband Debye dielectric model for each material.
-- Synthesis of a trace width or a pair gap for a target impedance.
+- Synthesis for a target impedance in one variable: the trace width, the pair gap, the coplanar gap, a dielectric height, the copper thickness or εr.
 - A tolerance band of the impedance from the input tolerances, with the sensitivities and the extreme corners.
+- Files for circuit simulators: Touchstone, W-element and CSV, on a dense frequency grid.
+- Sweeps over one or two inputs, and the potential and electric field of each mode.
 
 The structure families are `surface_ms`, `coated_ms`, `embedded_ms`, `sym_sl`, `offset_sl`, `cpw` and `gcpw`: surface, coated and embedded microstrip, symmetric and offset stripline, and coplanar waveguide with and without a ground plane, as single lines and pairs, with rectangular or trapezoidal traces. Every result carries its own error estimates, converged flags and warnings.
 
@@ -76,6 +78,79 @@ w = 169.8 um for Z0 = 50.00 ohm, estimate 8.5e-04
 
 Lengths are in µm, frequencies in Hz, and the estimates are relative.
 
+## Files, sweeps and fields
+
+These blocks go on from the example above, with a pair on smooth copper.
+
+### Files for circuit simulators
+
+`solve_frequencies` lists the frequencies to solve, `analyze` solves them, and `cuzo.export` writes the line at any frequency up to the highest one: S-parameters of a length of line as Touchstone, or R, L, G and C per metre as a W-element table or CSV. Each file states its largest error estimates and what the interpolation adds.
+
+```python
+from cuzo.export import write_csv, write_touchstone, write_w_element
+from cuzo.grid import solve_frequencies
+
+smooth = {**stackup, "layers": [{k: v for k, v in layer.items() if k != "roughness"} for layer in stackup["layers"]]}
+pair = {"schema": "structure-v0", "signal_layer": "S", "w": 100.0, "coupled": True, "s": 120.0}
+solved = analyze(smooth, {**pair, "solve": {"mode": "analyze", "frequencies_hz": solve_frequencies(20e9)}})
+
+grid = [k * 1e7 for k in range(2001)]  # 0 to 20 GHz in steps of 10 MHz
+write_touchstone(solved, length=50_000.0, path="pair.s4p", frequencies_hz=grid)  # 50 mm of line
+write_touchstone(solved, length=50_000.0, path="pair_mixed.s4p", mixed_mode=True, frequencies_hz=grid)
+write_w_element(solved, "pair.inc", frequencies_hz=grid)
+write_csv(solved, "pair.csv", frequencies_hz=grid)
+```
+
+A mixed-mode file lists its ports as D1,2 D3,4 C1,2 C3,4; scikit-rf reads it and orders them D1,2 C1,2 D3,4 C3,4. `cuzo.export.s_parameters` returns the same S-parameters as numbers, with an estimate of every entry.
+
+### Synthesis in any variable
+
+`vary` is `w`, `s`, `g`, `h`, `h_top`, `t` or `er`.
+
+```python
+s = synthesize(smooth, {**pair, "solve": {"mode": "synthesize", "target": {"zdiff": 90.0}, "vary": "h"}})
+print(f"h = {s['synthesis']['value']:.1f} um for Zdiff = {s['synthesis']['achieved']:.1f} ohm")
+```
+
+```
+h = 63.7 um for Zdiff = 90.0 ohm
+```
+
+### Sweeps
+
+`sweep` analyses the line at every value of one input or every pair of values of two. Each entry holds the complete `analyze` result.
+
+```python
+from cuzo import sweep
+
+for entry in sweep(smooth, pair, {"h": [80.0, 120.0], "w": [100.0, 150.0]})["entries"]:
+    print(entry["values"], f"Zdiff = {entry['result']['outputs']['z_diff']:.1f} ohm")
+```
+
+```
+{'h': 80.0, 'w': 100.0} Zdiff = 98.5 ohm
+{'h': 80.0, 'w': 150.0} Zdiff = 81.7 ohm
+{'h': 120.0, 'w': 100.0} Zdiff = 111.3 ohm
+{'h': 120.0, 'w': 150.0} Zdiff = 95.3 ohm
+```
+
+### The field of each mode
+
+`field_map` returns the potential and the electric field of each mode on the mesh of its solve, for x ≥ 0, with the `analyze` result beside them.
+
+```python
+from cuzo import field_map
+
+odd = field_map(smooth, pair)["modes"]["odd"]
+x, y = odd["nodes"].T
+print(f"{odd['potential'].max():.0f} V on the trace, {odd['potential'].min():.0f} V on the plane")
+# with matplotlib: plt.tripcolor(x, y, odd["triangles"][:, :3], odd["potential"], shading="gouraud")
+```
+
+```
+1 V on the trace, 0 V on the plane
+```
+
 ## Install
 
 From a clone of this repository, with Python 3.12:
@@ -118,3 +193,12 @@ Load it with `record = cuzo.laminates.load("my_laminates.json")`, give the layer
 cuzo is free software under the GNU General Public License, version 3 or later (GPL-3.0-or-later): see [LICENSE](LICENSE) and the [licence page](https://www.gnu.org/licenses/gpl-3.0.html).
 
 Copyright (C) 2026 Yiğit Gölebatmaz
+
+## Release notes
+
+### 1.3.0
+
+- New: `cuzo.export` writes Touchstone, W-element and CSV files, and `cuzo.grid` gives R, L, G and C on a dense frequency grid.
+- New: `synthesize()` varies `g`, `h`, `h_top`, `t` and `er` as well as `w` and `s`.
+- New: `sweep()` and `field_map()`.
+- Fixed: up to 1.2.4, `synthesize()` could raise an error for a target whose root lay at its search bracket's end. It never returned a wrong value.
