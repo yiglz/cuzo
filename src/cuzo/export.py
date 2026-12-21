@@ -1,4 +1,5 @@
-"""Line files for circuit simulators, written from a `result-v1` of a single line or a symmetric pair.
+"""Line files for circuit simulators, written from a `result-v1` of a single line, a symmetric pair or a general line of N
+conductors.
 
 - `write_touchstone(result, length, path)`: the S-parameters of a line of a given length, single-ended (Touchstone 1.x)
   or, for a pair, mixed-mode (Touchstone 2.1). `s_parameters` returns the same numbers with an estimate of each entry.
@@ -20,9 +21,14 @@ R·ℓ, S11 = r/(2 + r) and S21 = 2/(2 + r) with r = R·ℓ/Z0.
 **A symmetric pair** is two such lines, its odd and even modes, each with its own R, L, G, C per trace and the port
 resistance Z0. Ports 1 and 2 are traces 1 and 2 at one end, ports 3 and 4 the same traces at the other end:
     S11 = (E11 + O11)/2,  S21 = (E11 − O11)/2,  S31 = (E21 + O21)/2,  S41 = (E21 − O21)/2,
-the rest by symmetry. A result whose matrices are not those of its two modes is refused. In mixed mode, with the
-differential reference 2·Z0 and the common reference Z0/2, the waves are (a_i ∓ a_j)/√2, so the differential S is O, the
-common S is E, and the conversion between them is zero.
+the rest by symmetry. In mixed mode, with the differential reference 2·Z0 and the common reference Z0/2, the waves are
+(a_i ∓ a_j)/√2, so the differential S is O, the common S is E, and the conversion between them is zero.
+
+**A general line** (a pair of two different traces, three or four traces, a broadside pair whose traces are not alike, and
+a pair whose matrices are not those of its two modes) is written from its R, L, G and C matrices at its solved points:
+S of 2N ports by `cuzo.export_general`, a pair's mixed mode with its conversion terms, the tables with every entry of
+the lower triangle. Interpolation between solved points (``frequencies_hz``) joins modes, and is given for one line and
+a symmetric pair.
 
 **The estimate of an S entry** is absolute. The errors |δa| = ℓ·|(e_R·R, ω·e_L·L)| and |δb| = ℓ·|(e_G·G, ω·e_C·C)|, with
 e the relative estimate plus the interpolation's added part of each quantity, pass through the derivatives:
@@ -48,7 +54,8 @@ import numpy as np
 
 from cuzo.errors import InvalidInputError
 from cuzo.geometry._fields import positive
-from cuzo.grid import NO_LIMIT, QUANTITIES, frequency_grid, maxwell
+from cuzo.grid import NO_C_LIMIT, NO_LIMIT, QUANTITIES, frequency_grid, maxwell
+from cuzo import export_general as eg
 
 logger = logging.getLogger(__name__)
 
@@ -56,13 +63,14 @@ _UM = 1e-6  # m per µm (SI definition of the micrometre)
 STEPS = np.linspace(-1.0, 1.0, 9)  # chosen: the shares of L's and C's errors at which S's derivatives are taken
 SAME_MATRIX = 1e-9  # chosen: of a matrix's largest entry; above the rounding of a result, below any estimate
 PORTS = {"single": ["1", "2"], "pair": ["1", "2", "3", "4"], "mixed": ["D1,2", "D3,4", "C1,2", "C3,4"]}
+EDGE_SHARE = 1e-6  # relative: a requested frequency that is a solved point
 UNITS = {"r": "ohm_per_m", "l": "h_per_m", "g": "s_per_m", "c": "f_per_m"}
 
 NO_POINTS = "holds no frequency points; analyze() gives them with structure.solve.frequencies_hz"
 NOT_A_LINE = "must be a single line's or a symmetric pair's"
 NOT_A_PAIR = "applies to a pair; this result is a single line's"
-NOT_ITS_MODES = ("is not the matrix of the point's odd and even modes; a pair's files are written from its modes, for two "
-                 "equal traces")
+GENERAL_GRID = ("lies between the solved points of a line of several different traces, which is written at its solved "
+                "frequencies; give frequencies the result holds")
 NOT_COMPUTED = "was not computed: the time budget ended before it; raise settings.budget.time_s"
 NO_R = ("has no R: the analysis computed no conductor loss (loss_model.conductor gives the reason); allow_zero_r=True "
         "writes the file with R = 0")
@@ -133,21 +141,36 @@ def _checked(result: dict, allow_zero_r: bool) -> bool:
     points = result.get("points")
     if not points:
         raise InvalidInputError("result", NO_POINTS)
-    if set(points[0]["modes"]) != {1: {"single"}, 2: {"odd", "even"}}.get(result["n_conductors"]):
+    if isinstance(points[0]["modes"], list):
+        n = result["n_conductors"]
+        if n not in (2, 3, 4) or any(len(p["modes"]) != n or len(p["c_matrix"]) != n for p in points):
+            raise InvalidInputError("result", NOT_A_LINE)
+    elif set(points[0]["modes"]) != {1: {"single"}, 2: {"odd", "even"}}.get(result["n_conductors"]):
         raise InvalidInputError("result", NOT_A_LINE)
     for i, p in enumerate(points):
         if p["l_matrix"] is None:
             raise InvalidInputError(f"result.points[{i}]", NOT_COMPUTED)
         if p["r_matrix"] is None and not allow_zero_r:
             raise InvalidInputError(f"result.points[{i}]", NO_R)
-        for k in QUANTITIES if result["n_conductors"] == 2 else ():
+    return points[0]["r_matrix"] is None
+
+
+def _general(result: dict) -> bool:
+    """Whether a checked result is written from its matrices: a general line, or a pair with a point whose R, L, G or C
+    matrix is not that of its odd and even modes (X11 = X22 = (X_e + X_o)/2, X12 = (X_e − X_o)/2) within 1e-9 of its
+    largest entry."""
+    points = result["points"]
+    if isinstance(points[0]["modes"], list):
+        return True
+    for p in points if result["n_conductors"] == 2 else ():
+        for k in QUANTITIES:
             given, (odd, even) = p[f"{k}_matrix"], (p["modes"][name].get(k) for name in ("odd", "even"))
             if given is None or odd is None or even is None:
                 continue
             given, own = np.asarray(given, dtype=float), maxwell(odd, even)
             if given.shape != (2, 2) or not (np.abs(given - own) <= SAME_MATRIX * np.abs(own).max()).all():
-                raise InvalidInputError(f"result.points[{i}].{k}_matrix", NOT_ITS_MODES)
-    return points[0]["r_matrix"] is None
+                return True
+    return False
 
 
 def _grid(result: dict, frequencies_hz: Iterable[float] | None) -> dict:
@@ -230,6 +253,8 @@ def _s_parameters(result: dict, length: float, z_ref: float, mixed_mode: bool, a
     zero_r = _checked(result, allow_zero_r)
     if mixed_mode and result["n_conductors"] != 2:
         raise InvalidInputError("mixed_mode", NOT_A_PAIR)
+    if _general(result):
+        return _general_s(result, length_m, z0, mixed_mode, zero_r, frequencies_hz)
     grid = _grid(result, frequencies_hz)
     s, est = _network(_modes_s(grid, length_m, z0), mixed_mode)
     return grid, zero_r, PORTS["mixed" if mixed_mode else "single" if s.shape[1] == 2 else "pair"], s, est
@@ -274,6 +299,8 @@ def touchstone(result: dict, length: float, *, z_ref: float = 50.0, mixed_mode: 
     estimates of S, the step of R and L where the mesh changes, the points that did not converge and, with
     ``frequencies_hz``, the largest part that the interpolation adds; the solved points are then marked."""
     grid, zero_r, ports, s, est = _s_parameters(result, length, z_ref, mixed_mode, allow_zero_r, frequencies_hz)
+    if grid.get("general"):
+        return _general_touchstone(result, length, float(z_ref), mixed_mode, grid, zero_r, ports, s, est)
     z0, f, n = float(z_ref), grid["f_hz"], len(ports)
     of, where = (("a uniform line", "ports 1 and 2 are the line's two ends") if n == 2 else
                  ("a uniform symmetric pair", "ports 1 and 2 are traces 1 and 2 at one end, 3 and 4 the same at the other"))
@@ -318,8 +345,8 @@ def write_touchstone(result: dict, length: float, path: str | PathLike[str], *, 
                      frequencies_hz: Iterable[float] | None = None) -> Path:
     """Write `touchstone`'s text to ``path``, whose name ends in ``.s2p`` for a single line, in ``.s4p`` for a pair, or in
     ``.ts``, and return the path. An existing file is replaced; nothing is written when the result is refused."""
-    pair = isinstance(result, dict) and result.get("n_conductors") == 2
-    suffix = ".s4p" if pair else ".s2p"
+    n = result.get("n_conductors") if isinstance(result, dict) else None
+    suffix = f".s{2 * n}p" if n in (2, 3, 4) else ".s2p"
     if Path(path).suffix.lower() not in (suffix, ".ts"):
         raise InvalidInputError("path", f"must end in {suffix}, the extension of a {suffix[2]}-port Touchstone file, or in .ts")
     return _write(path, touchstone(result, length, z_ref=z_ref, mixed_mode=mixed_mode, allow_zero_r=allow_zero_r,
@@ -361,6 +388,8 @@ def w_element(result: dict, *, name: str = "line", allow_zero_r: bool = False,
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,255}", name):
         raise InvalidInputError("name", BAD_NAME)
     zero_r = _checked(result, allow_zero_r)
+    if _general(result):
+        return _general_w_element(result, name, zero_r, frequencies_hz)
     grid = _grid(result, frequencies_hz)
     if grid["f_hz"][0] != 0.0:
         raise InvalidInputError("result" if frequencies_hz is None else "frequencies_hz", NO_DC)
@@ -413,8 +442,10 @@ def csv_table(result: dict, *, allow_zero_r: bool = False, frequencies_hz: Itera
     ``r11_ohm_per_m``, ``l11_h_per_m``, ``g11_s_per_m``, ``c11_f_per_m``, and for a pair the same with ``12`` (the
     matrices are symmetric, 22 = 11 and 21 = 12, in Maxwellian form); per entry its relative estimate ``est_r11`` … and
     the relative part ``added_r11`` … that the interpolation adds, empty where not available. The arguments are those of
-    `touchstone`."""
+    `touchstone`. A general line has a column for every entry of the lower triangle, 11, 12, …, 22, … in that order."""
     zero_r = _checked(result, allow_zero_r)
+    if _general(result):
+        return _general_csv(result, zero_r, frequencies_hz)
     grid = _grid(result, frequencies_hz)
     entries = [(q, 0, j) for j in range(result["n_conductors"]) for q in QUANTITIES]
     m = grid["matrices"]
@@ -440,3 +471,239 @@ def write_csv(result: dict, path: str | PathLike[str], *, allow_zero_r: bool = F
     """Write `csv_table`'s text to ``path`` and return the path. An existing file is replaced; nothing is written when the
     result is refused."""
     return _write(path, csv_table(result, allow_zero_r=allow_zero_r, frequencies_hz=frequencies_hz))
+
+
+# ------------------------------------------------------------------------------------------- a general line
+def _entry_est(p: dict, key: str, x: np.ndarray, zero_r: bool) -> np.ndarray | None:
+    """A point's absolute estimate of every entry of R, L, G or C (``key``), None where a nonzero entry has none.
+
+    A general line's point: R and L from `rl_est` (without conductor loss L from `est.l_matrix`, R = 0 exactly), G and C
+    from `est`. A pair's point: R and L from `rl_est`, else and for G and C by its modes' sum rule,
+    |δX11| = |δX12| ≤ ½(e_o·|X_o| + e_e·|X_e|)."""
+    n = len(x)
+    if key == "r" and zero_r:
+        return np.zeros((n, n))
+    rel = None
+    if key in ("r", "l") and p.get("rl_est") is not None:
+        rel = p["rl_est"][key]
+    elif isinstance(p["modes"], list):
+        rel = (p.get("est") or {}).get(f"{key}_matrix")
+    else:
+        o, e = p["modes"]["odd"], p["modes"]["even"]
+        eo, ee = (m.get("est", {}).get(key) for m in (o, e))
+        if eo is not None and ee is not None and o.get(key) is not None and e.get(key) is not None:
+            d = 0.5 * (eo * abs(o[key]) + ee * abs(e[key]))
+            return np.full((2, 2), d)
+    if rel is None:
+        return None
+    out = np.zeros((n, n))
+    for i in range(n):
+        for j in range(n):
+            if rel[i][j] is None:
+                if x[i, j] != 0.0:
+                    return None
+                continue
+            out[i, j] = rel[i][j] * abs(x[i, j])
+    return out
+
+
+def _general_points(result: dict, zero_r: bool, frequencies_hz: Iterable[float] | None) -> list[dict]:
+    """The solved points the files hold (all, or those ``frequencies_hz`` names), each with its matrices and their
+    absolute estimates."""
+    points = result["points"]
+    if frequencies_hz is not None:
+        q = [float(positive(x, f"frequencies_hz[{i}]") if x else 0.0) for i, x in enumerate(frequencies_hz)]
+        if not q or any(b <= a for a, b in zip(q, q[1:])):
+            raise InvalidInputError("frequencies_hz", "must hold at least one frequency, strictly increasing")
+        f = [p["f_hz"] for p in points]
+        chosen = []
+        for i, x in enumerate(q):
+            k = next((k for k, y in enumerate(f) if abs(y - x) <= EDGE_SHARE * max(abs(x), 1.0)), None)
+            if k is None:
+                raise InvalidInputError(f"frequencies_hz[{i}]", GENERAL_GRID)
+            chosen.append(points[k])
+        points = chosen
+    out = []
+    for p in points:
+        n = len(p["c_matrix"])
+        mats = {k: (np.zeros((n, n)) if k == "r" and p["r_matrix"] is None else np.asarray(p[f"{k}_matrix"], float))
+                for k in QUANTITIES}
+        out.append({"f_hz": float(p["f_hz"]), "mats": mats, "point": p,
+                    "est": {k: _entry_est(p, k, mats[k], zero_r) for k in QUANTITIES}})
+    return out
+
+
+def _general_head(result: dict, pts: list[dict], zero_r: bool) -> list[str]:
+    """What every file of a general line states: per matrix its largest absolute estimate over its largest entry, the
+    mesh change, R = 0 and the points that did not converge. The header uses the matrix's largest entry, not each entry,
+    since an entry that crosses zero (a mutual resistance) has a large relative estimate where its absolute one is small;
+    the per-entry estimates are in the CSV table."""
+    parts = []
+    for k in ("l", "g", "c") if zero_r else QUANTITIES:
+        rel = []
+        for x in pts:
+            e, m = x["est"][k], x["mats"][k]
+            if e is None:
+                rel = None
+                break
+            top = float(np.abs(m).max())
+            if top > 0.0:
+                rel.append(float(np.max(e)) / top)
+        parts.append(f"{k.upper()} {'not available' if rel is None else format(max(rel, default=0.0), '.1e')}")
+    head = [f"largest estimates of each matrix relative to its largest entry: {', '.join(parts)}"]
+    edge, f = result.get("conductor_bands"), [x["f_hz"] for x in pts]
+    if edge is not None and edge.get("jump") is not None and f[0] <= edge["edge_hz"] < f[-1]:
+        jr = max(j["r"] for j in edge["jump"].values())
+        jl = max(j["l"] for j in edge["jump"].values())
+        head.append(f"R and L step just above {edge['edge_hz']:g} Hz, where the mesh changes: largest R {jr:.1e}, "
+                    f"L {jl:.1e} (relative)")
+    if zero_r:
+        head.append("R = 0: the analysis computed no conductor loss")
+    open_points = [repr(x["f_hz"]) for x in pts if not x["point"]["converged"]]
+    if open_points:
+        head.append(f"not converged at (Hz): {', '.join(open_points)}")
+    return head
+
+
+def _general_s(result: dict, length_m: float, z0: float, mixed_mode: bool, zero_r: bool,
+               frequencies_hz: Iterable[float] | None) -> tuple[dict, bool, list[str], np.ndarray, np.ndarray]:
+    pts = _general_points(result, zero_r, frequencies_hz)
+    n = result["n_conductors"]
+    s = np.array([eg.network(x["f_hz"], x["mats"], length_m, z0, mixed_mode) for x in pts])
+    est = np.array([eg.network_estimate(x["f_hz"], x["mats"], x["est"], length_m, z0, mixed_mode) for x in pts])
+    grid = {"general": True, "f_hz": [x["f_hz"] for x in pts], "solved": [True] * len(pts), "points": pts}
+    ports = PORTS["mixed"] if mixed_mode else [str(k) for k in range(1, 2 * n + 1)]
+    return grid, zero_r, ports, s, est
+
+
+def _general_touchstone(result: dict, length: float, z0: float, mixed_mode: bool, grid: dict, zero_r: bool,
+                        ports: list[str], s: np.ndarray, est: np.ndarray) -> str:
+    """`touchstone` of a general line: 2N ports, Version 1.x (rows of at most four values per line), or a pair's mixed
+    mode in Version 2.1 with the conversion terms."""
+    n, f, m = result["n_conductors"], grid["f_hz"], len(ports)
+    head = [_title(result, f"{'mixed-mode ' if mixed_mode else ''}S-parameters of a uniform line of {n} conductors"),
+            f"family {result['family']}, length {float(length)!r} um; ports 1 to {n} are traces 1 to {n} at one end, "
+            f"{n + 1} to {2 * n} the same at the other",
+            f"input {result['input_hash']}", *_general_head(result, grid["points"], zero_r),
+            f"largest estimate of any S entry (absolute): {format(est.max(), '.1e') if np.isfinite(est).all() else 'not available'}"]
+    if mixed_mode:
+        head.append(f"differential reference {2 * z0!r} ohm, common reference {z0 / 2!r} ohm; the conversion terms between "
+                    "the modes are given: the traces differ")
+    lines = [f"! {h}" for h in head]
+    if mixed_mode:
+        lines += ["[Version] 2.1", f"# Hz S RI R {z0!r}", "[Number of Ports] 4", f"[Number of Frequencies] {len(f)}",
+                  "[Reference] " + " ".join([repr(z0)] * 4), f"[Mixed-Mode Order] {' '.join(ports)}", "[Network Data]"]
+    else:
+        lines += [f"# Hz S RI R {z0!r}",
+                  f"! f and the rows S1j to S{m}j, j = 1 to {m} (real, imaginary), at most four values per line"]
+    for fi, rows in zip(f, s):
+        first = True
+        for row in rows:
+            for c0 in range(0, m, 4):
+                lines.append(" ".join([*([repr(float(fi))] if first else []),
+                                       *(f"{v:.12e}" for z in row[c0:c0 + 4] for v in (z.real, z.imag))]))
+                first = False
+    if mixed_mode:
+        lines.append("[End]")
+    logger.debug("touchstone: %d ports, %d points, length %g um (general line)", m, len(f), length)
+    return "\n".join(lines) + "\n"
+
+
+def _general_limits(result: dict, pts: list[dict]) -> dict[str, tuple[np.ndarray, str]]:
+    """L and C at infinite frequency of a general line: L the lossless L, C the dielectric model's limit per entry
+    (`cuzo.grid`); each with its largest relative estimate as text. Refused where none is stated."""
+    from cuzo import grid as gr
+
+    p0 = result["points"][0]
+    if not isinstance(p0["modes"], list) and any(m.get("smooth") for m in p0["modes"].values()):
+        raise InvalidInputError("result", NO_TABLE.format(why=NO_LIMIT))
+    n = result["n_conductors"]
+    lossless = result["lossless"]
+    l_inf = np.asarray(lossless["outputs"]["l_matrix"], float)
+    q = lossless["quality"]
+    if isinstance(p0["modes"], list):
+        rel = [v for row in q["est_error_matrices"]["l_matrix"] for v in row]
+    else:
+        rel = [q["est_error_by_output"].get(f"eps_eff_{k}") for k in ("odd", "even")]
+    l_text = "L not available" if any(v is None for v in rel) else f"L {max(rel):.1e}"
+    bands = sorted({(d["f1_hz"], d["f2_hz"]) for d in result["loss_model"]["dielectric"].values()
+                    if d["model"] == "wideband_debye"})
+    f = np.array([x["f_hz"] for x in pts])
+    c = np.array([x["mats"]["c"] for x in pts])
+    if not bands:
+        c_inf, parts = c[-1], [pts[-1]["est"]["c"]]
+        c_rel = None if parts[0] is None else max(parts[0][i, j] / abs(c_inf[i, j]) for i in range(n) for j in range(n)
+                                                  if c_inf[i, j] != 0.0)
+    else:
+        all_f = np.array([p["f_hz"] for p in result["points"]], dtype=float)
+        needed = gr.solve_frequencies(all_f[-1]) if all_f[-1] > 0.0 else [0.0, gr.EDGE_HZ]
+        missing = [x for x in needed if not np.isclose(all_f, x, rtol=gr.SAME, atol=0.0).any()]
+        if missing or len(f) != len(all_f):
+            raise InvalidInputError("result", NO_TABLE.format(why=NO_C_LIMIT.format(n=len(needed), top=all_f[-1], rough="")))
+        c_inf, c_rel = np.zeros((n, n)), 0.0
+        for i in range(n):
+            for j in range(i, n):
+                e = None if pts[-1]["est"]["c"] is None else np.array([x["est"]["c"][i, j] / abs(x["mats"]["c"][i, j])
+                                                                       for x in pts])
+                v = gr._c_at_infinity(bands, f, c[:, i, j], e)
+                c_inf[i, j] = c_inf[j, i] = v["value"]
+                c_rel = None if c_rel is None or v["est"] is None else max(c_rel, v["est"] + v["added"])
+    c_text = "C not available" if c_rel is None else f"C {c_rel:.1e}"
+    return {"l": (l_inf, l_text), "c": (c_inf, c_text)}
+
+
+def _general_w_element(result: dict, name: str, zero_r: bool, frequencies_hz: Iterable[float] | None) -> str:
+    """`w_element` of a general line: N × N tables, the lower triangle row by row."""
+    pts = _general_points(result, zero_r, frequencies_hz)
+    if pts[0]["f_hz"] != 0.0:
+        raise InvalidInputError("result" if frequencies_hz is None else "frequencies_hz", NO_DC)
+    limits = _general_limits(result, pts)
+    n = result["n_conductors"]
+    low = [(i, j) for i in range(n) for j in range(i + 1)]
+    nodes = " ".join([*(f"in{i + 1}" for i in range(n)), "ref", *(f"out{i + 1}" for i in range(n)), "ref"])
+    top = f"{pts[-1]['f_hz']:g} Hz"
+    head = [_title(result, "R, L, G and C per metre as a W-element table (IBIS-ISS 1.0)"),
+            f"family {result['family']}; use: Wxxx {nodes} N={n} L=<length in m> TABLEMODEL={name}",
+            f"input {result['input_hash']}", *_general_head(result, pts, zero_r),
+            "L at infinite frequency is the lossless L, C the dielectric model's limit; relative estimates: "
+            f"{limits['l'][1]}, {limits['c'][1]}",
+            f"above {top} {'G keeps its' if zero_r else 'R and G keep their'} last value{'' if zero_r else 's'}",
+            "matrices in Maxwellian form, the lower triangle row by row: " + ", ".join(f"{i + 1}{j + 1}" for i, j in low)]
+    tables = [k for k in ("l", "c", "r", "g") if not (k == "r" and zero_r)]
+    lines = [*(f"* {h}" for h in head), f".MODEL {name} W MODELTYPE=TABLE N={n}",
+             "+ " + " ".join(f"{k.upper()}MODEL={name}_{k}" for k in tables)]
+
+    def entries(m: np.ndarray) -> str:
+        return " ".join(f"{m[i][j]:.12e}" for i, j in low)
+    for k in tables:
+        lines.append(f".MODEL {name}_{k} sp N={n} SPACING=POI VALTYPE=REAL")
+        if k in limits:
+            lines.append(f"+ INFINITY={entries(limits[k][0])}")
+        lines.append(f"+ INTERPOLATION=LINEAR{'' if k in limits else ' EXTRAPOLATION=STEP'}")
+        lines.append(f"+ DATA=({len(pts)}")
+        lines += [f"+ {x['f_hz']!r} {entries(x['mats'][k])}" for x in pts]
+        lines.append("+ )")
+    logger.debug("w_element: %d conductors, %d points (general line)", n, len(pts))
+    return "\n".join(lines) + "\n"
+
+
+def _general_csv(result: dict, zero_r: bool, frequencies_hz: Iterable[float] | None) -> str:
+    """`csv_table` of a general line: every entry i ≤ j, with its relative estimate; `added` 0 (solved points only)."""
+    pts = _general_points(result, zero_r, frequencies_hz)
+    n = result["n_conductors"]
+    entries = [(q, i, j) for i in range(n) for j in range(i, n) for q in QUANTITIES]
+    names = [f"{q}{i + 1}{j + 1}" for q, i, j in entries]
+    head = [_title(result, "R, L, G and C per metre"), f"family {result['family']}", f"input {result['input_hash']}",
+            *_general_head(result, pts, zero_r)]
+    columns = ["f_hz", "solved", *(f"{x}_{UNITS[x[0]]}" for x in names), *(f"est_{x}" for x in names),
+               *(f"added_{x}" for x in names)]
+    lines = [f"# {h}" for h in head] + [",".join(columns)]
+    for x in pts:
+        values = [f"{x['mats'][q][i, j]:.12e}" for q, i, j in entries]
+        est = []
+        for q, i, j in entries:
+            e, v = x["est"][q], x["mats"][q][i, j]
+            est.append("" if e is None or v == 0.0 else f"{e[i, j] / abs(v):.12e}")
+        lines.append(",".join([repr(x["f_hz"]), "1", *values, *est, *([f"{0.0:.12e}"] * len(entries))]))
+    logger.debug("csv_table: %d conductors, %d points (general line)", n, len(pts))
+    return "\n".join(lines) + "\n"

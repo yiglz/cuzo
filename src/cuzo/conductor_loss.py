@@ -52,6 +52,16 @@ This module computes R and L of a lossy call's line from the product's geometry,
   two-level estimate (the value at level L + 1 with est = |x_{L+1} − x_L| / (r − 1), r = 2), are kept for studies; the
   product's call does not evaluate E-R.
 
+**A general line** (a pair of two widths, three or four traces, a broadside pair; `geometry.conductor.general_section`):
+the whole section, no symmetry line. Per box condition one solve per trace k: I_k = 1 A, every other trace 0 A, the
+return conductor −1 A; Z_jk = U_j − U_return of solve k (the series impedance per unit length), its diagonal P + jωW
+of solve k, symmetric to round-off (the average of Z and Zᵀ is taken); R = Re Z, L = Im Z / ω, and at DC L_jk = A_jᵀKA_k
+from the real potentials. From Z every excitation w ∈ {e_k} ∪ {e_j ± e_k} gives a mode X_w = wᵀXw / wᵀw (`ModeSpec`
+with ``weights``; for two traces e_1 − e_2 and e_1 + e_2 are named odd and even), so the walls' midpoint, half-gaps,
+the joint term and E-C's companion estimate with its envelope apply per mode unchanged; `matrices`,
+`matrix_estimates` and `matrix_truncation` take the entries back by X_jk = (X_{e_j+e_k} − X_{e_j−e_k}) / 2 and the
+pair's sum rule. E-R and the face shares are not defined there.
+
 **The return-width mark, on request** (``width_check``; off by default because of its time cost; off, every point reads
 `not_checked`): after the estimates, the product's call solves its points again, from the lowest upward, on the section
 with every return plane's width doubled (`prepare_wide`; the same mesh design rules, walls and level 0; no companion:
@@ -100,7 +110,7 @@ from scipy.constants import mu_0
 from threadpoolctl import threadpool_limits
 
 from cuzo.adapt.mqs_estimator import eta2, relative
-from cuzo.errors import InvalidInputError, NodeLimitError
+from cuzo.errors import InvalidInputError, NodeLimitError, UnsupportedStructureError
 from cuzo.fem.mqs import assemble, solve
 from cuzo.geometry.conductor import LineSection, conductivities, line_section
 from cuzo.geometry.families import resolve
@@ -146,6 +156,14 @@ ESTIMATORS = ("E-C", "E-R", "E-2L")
 COMPANION_F = {"R": 0.7575811261249529, "L": 0.5877697274677075}
 # Whether COMPANION_F is calibrated for the estimate as it is now.
 COMPANION_CALIBRATED = True
+# One mesh across the call's frequencies (the setting one_mesh): E-C's factors for that call, **calibrated** by the rule
+# of the two-mesh factors (1.1 × the largest error / raw over the comparisons whose error is at least the reference's
+# uncertainty; a comparison whose error and raw estimate are both below 1e-9, round-off, sets none) against
+# finite-element R and L of six lines (single and coupled microstrip and stripline, rectangular and trapezoidal traces),
+# DC – 40 GHz (fitted), rounded up. R: 0.48248 (a single stripline, 300 kHz); L: 0.74997 (a coupled stripline, odd
+# mode, DC).
+ONE_MESH_F = {"R": 0.4825, "L": 0.750}
+ONE_MESH_CALIBRATED = True
 COMPANION_WARNING = ("conductor loss: the error estimate's coarse companion mesh could not be built ({why}); R and L of "
                      "the points solved with it are reported without estimates")
 # A companion whose field region's smallest angle lies below COMPANION_MIN_ANGLE_DEG is used, with this warning once per
@@ -206,11 +224,18 @@ class ModeSpec:
     currents: dict[int, float | None]
     odd: bool  # A = 0 on the symmetry line
     i2: float  # Σ|I|² of the full line per unit drive in the half (Z = (P_half + jωW_half) / i2)
+    weights: tuple[float, ...] | None = None  # a general line: the excitation w over the traces (X_w = wᵀXw / wᵀw)
 
 
 def skin_depth(f_hz: float, sigma: float) -> float:
     """δ = 1 / √(π f μ0 σ) (m); inf at DC."""
     return math.inf if f_hz == 0 else 1.0 / math.sqrt(math.pi * f_hz * mu_0 * sigma)
+
+
+def conductor_layers(st, r) -> tuple[str, ...]:
+    """The copper layers besides the signal layer whose conductivity the solve needs: a broadside pair's second trace
+    layer, then the return planes."""
+    return (*((st.broadside_layer,) if r.family == "broadside_sl" else ()), *r.plane_ids)
 
 
 def prepare(stackup: dict, structure: dict) -> tuple[LineSection, tuple[float, ...]]:
@@ -220,7 +245,7 @@ def prepare(stackup: dict, structure: dict) -> tuple[LineSection, tuple[float, .
     layers = validate_stackup(stackup)
     r = resolve(layers, st)
     planes = return_planes(st, r, layers)
-    sig = conductivities(stackup, st.signal_layer, r.plane_ids)
+    sig = conductivities(stackup, st.signal_layer, conductor_layers(st, r))
     return line_section(r, planes, sig, st.signal_layer, _UM), tuple(st.frequencies_hz)
 
 
@@ -232,7 +257,7 @@ def prepare_wide(stackup: dict, structure: dict, factor: float = WIDTH_FACTOR) -
     layers = validate_stackup(stackup)
     r = resolve(layers, st)
     planes = [{**q, "width": factor * q["width"]} for q in return_planes(st, r, layers)]
-    sig = conductivities(stackup, st.signal_layer, r.plane_ids)
+    sig = conductivities(stackup, st.signal_layer, conductor_layers(st, r))
     return line_section(r, planes, sig, st.signal_layer, _UM)
 
 
@@ -268,7 +293,32 @@ def width_marks(change: float, est_w: float | None, est_2w: float | None,
     return names[0]
 
 
+def general_specs(n: int) -> list[ModeSpec]:
+    """A general line's excitation modes: each trace alone (line_k), and each pair of traces in phase and in
+    antiphase (j+k, j-k; for two traces even and odd), 1-based."""
+    def unit(*pairs):
+        w = [0.0] * n
+        for k, v in pairs:
+            w[k] = v
+        return tuple(w)
+
+    out = [ModeSpec(f"line_{k + 1}", {}, False, 1.0, unit((k, 1.0))) for k in range(n)]
+    for j in range(n):
+        for k in range(j + 1, n):
+            plus, minus = (("even", "odd") if n == 2 else (f"{j + 1}+{k + 1}", f"{j + 1}-{k + 1}"))
+            out += [ModeSpec(plus, {}, False, 1.0, unit((j, 1.0), (k, 1.0))),
+                    ModeSpec(minus, {}, False, 1.0, unit((j, 1.0), (k, -1.0)))]
+    return out
+
+
+def pair_names(n: int, j: int, k: int) -> tuple[str, str]:
+    """The in-phase and antiphase excitation modes of traces j < k (0-based)."""
+    return ("even", "odd") if n == 2 else (f"{j + 1}+{k + 1}", f"{j + 1}-{k + 1}")
+
+
 def mode_specs(ls: LineSection) -> list[ModeSpec]:
+    if ls.general:
+        return general_specs(ls.n)
     if ls.pair:
         return [ModeSpec("odd", {0: 1.0, 1: None}, True, 1.0), ModeSpec("even", {0: 1.0, 1: -1.0}, False, 1.0)]
     return [ModeSpec("single", {0: 1.0, 1: -1.0}, False, 2.0)]
@@ -295,6 +345,8 @@ def solve_point(ls: LineSection, mesh: ConductorMesh, asm, f_hz: float, specs: l
     t0 = time.perf_counter()
     omega = 2.0 * math.pi * f_hz
     corner = int(mesh.box_nodes[np.argmax(mesh.p[mesh.box_nodes, 0] + mesh.p[mesh.box_nodes, 1])])
+    if ls.general:
+        return _solve_general(ls, mesh, asm, omega, specs, walls, faces, corner, t0)
     out = {}
     er_s = 0.0
     for sp_ in specs:
@@ -337,6 +389,58 @@ def solve_point(ls: LineSection, mesh: ConductorMesh, asm, f_hz: float, specs: l
         }
     out["_solve_s"] = time.perf_counter() - t0  # both walls, every mode, E-R included
     out["_er_s"] = er_s  # of which E-R
+    return out
+
+
+def general_matrices(ls: LineSection, asm, omega: float, dirichlet: np.ndarray | None, corner: int
+                     ) -> tuple[np.ndarray, np.ndarray, float]:
+    """A general line's R and L (n × n, per unit length) under one box condition from its n unit-current solves, and
+    the largest indicator of the solves."""
+    n = ls.n
+    sols = []
+    for k in range(n):
+        cur = {j: (1.0 if j == k else 0.0) for j in range(n)}
+        cur[n] = -1.0
+        sols.append(solve(asm, omega, cur, dirichlet=dirichlet, pin=None if dirichlet is not None else corner))
+    z = np.array([[sols[k].U[j] - sols[k].U[n] for k in range(n)] for j in range(n)])
+    for k in range(n):  # the diagonal from the energy identity, U_k − U_n = P + jωW of solve k
+        z[k, k] = sols[k].power + 1j * omega * sols[k].energy
+    z = 0.5 * (z + z.T)
+    if omega > 0:
+        r, l = z.real, z.imag / omega
+    else:  # DC: the co-energy's bilinear form of the real potentials
+        a = np.array([np.real(s.A) for s in sols])
+        r = z.real
+        l = a @ (asm.K @ a.T)
+        l = 0.5 * (l + l.T)
+    return r, l, max(s.indicator for s in sols)
+
+
+def _solve_general(ls: LineSection, mesh, asm, omega: float, specs: list[ModeSpec], walls: tuple[str, ...],
+                   faces: dict | None, corner: int, t0: float) -> dict:
+    """`solve_point` of a general line: the unit-current solves per wall, then every excitation mode from R and L."""
+    if faces is not None:
+        raise UnsupportedStructureError("conductor loss: the face shares of a general line are not supported")
+    per_wall = {wall: general_matrices(ls, asm, omega, mesh.box_nodes if wall == "dirichlet" else None, corner)
+                for wall in walls}
+    out = {}
+    for sp_ in specs:
+        w = np.array(sp_.weights)
+        vals = {wall: {"R": float(w @ r @ w / (w @ w)), "L": float(w @ l @ w / (w @ w)), "indicator": ind}
+                for wall, (r, l, ind) in per_wall.items()}
+        n, d = vals["neumann"], vals.get("dirichlet")
+        two = d is not None
+        gap = {k: abs(n[k] - d[k]) / (n[k] + d[k]) if two else None for k in ("R", "L")}
+        out[sp_.name] = {
+            "R": 0.5 * (n["R"] + d["R"]) if two else n["R"], "L": 0.5 * (n["L"] + d["L"]) if two else n["L"],
+            "trunc_R": gap["R"], "trunc_L": gap["L"], "half_gap_R": gap["R"], "half_gap_L": gap["L"],
+            "R_neumann": n["R"], "L_neumann": n["L"],
+            "R_dirichlet": d["R"] if two else None, "L_dirichlet": d["L"] if two else None,
+            "indicator": max(n["indicator"], d["indicator"]) if two else n["indicator"],
+            "est_R_ER": None, "est_L_ER": None,
+        }
+    out["_solve_s"] = time.perf_counter() - t0
+    out["_er_s"] = 0.0
     return out
 
 
@@ -521,7 +625,24 @@ def zone_losses(asm, geo: dict, sol, omega: float, i2: float) -> np.ndarray:
     return np.array([pe[m].sum() for m in geo["zones"]])
 
 
+def _general_n(modes: dict) -> int:
+    return sum(1 for k in modes if k.startswith("line_"))
+
+
 def matrices(modes: dict) -> tuple[list, list]:
+    if "line_1" in modes:  # a general line: X_kk from line_k, X_jk = (X_{j+k} − X_{j−k}) / 2
+        n = _general_n(modes)
+        out = []
+        for q in ("R", "L"):
+            x = [[0.0] * n for _ in range(n)]
+            for k in range(n):
+                x[k][k] = modes[f"line_{k + 1}"][q]
+            for j in range(n):
+                for k in range(j + 1, n):
+                    p, m = pair_names(n, j, k)
+                    x[j][k] = x[k][j] = 0.5 * (modes[p][q] - modes[m][q])
+            out.append(x)
+        return out[0], out[1]
     if "single" in modes:
         m = modes["single"]
         return [[m["R"]]], [[m["L"]]]
@@ -539,6 +660,8 @@ def matrix_estimates(modes: dict) -> tuple[list, list]:
     def rel(num: float | None, x: float) -> float | None:
         return None if num is None or x == 0.0 else num / abs(x)
 
+    if "line_1" in modes:
+        return _general_rel(modes, "est")
     if "single" in modes:
         m = modes["single"]
         return [[m["est_R"]]], [[m["est_L"]]]
@@ -552,9 +675,46 @@ def matrix_estimates(modes: dict) -> tuple[list, list]:
     return out[0], out[1]
 
 
+def _general_rel(modes: dict, kind: str) -> tuple[list, list]:
+    """A general line's per-entry relative terms (``kind`` "est": the estimates, "trunc": the box-truncation terms)
+    from its excitation modes': |δX_kk| ≤ e_k·|X_kk|, |δX_jk| ≤ ½(e_+·|X_+| + e_−·|X_−|), relative to |X_jk|; None
+    where a mode's term is None or the entry is 0."""
+    n = _general_n(modes)
+    out = []
+    for q in ("R", "L"):
+        def term(name):
+            m = modes[name]
+            v = m.get(f"{kind}_{q}")
+            return None if v is None else v * abs(m[q])
+
+        x = [[None] * n for _ in range(n)]
+        for k in range(n):
+            m = modes[f"line_{k + 1}"]
+            x[k][k] = m.get(f"{kind}_{q}")
+        for j in range(n):
+            for k in range(j + 1, n):
+                p, mn = pair_names(n, j, k)
+                a, b = term(p), term(mn)
+                xjk = 0.5 * (modes[p][q] - modes[mn][q])
+                x[j][k] = x[k][j] = None if a is None or b is None or xjk == 0.0 else 0.5 * (a + b) / abs(xjk)
+        out.append(x)
+    return out[0], out[1]
+
+
+def matrix_truncation(modes: dict) -> tuple[list, list] | None:
+    """A general line's per-entry box-truncation terms (relative), from its modes' (the point's own half-gap or the
+    joint term, as `lossy.truncation` reads them), by the sum rule of `_general_rel`; None for other lines."""
+    if "line_1" not in modes:
+        return None
+    m = {k: {**v, "trc_R": v.get("half_gap_R") if v.get("half_gap_R") is not None else v.get("trunc_R"),
+             "trc_L": v.get("half_gap_L") if v.get("half_gap_L") is not None else v.get("trunc_L")}
+         for k, v in modes.items()}
+    return _general_rel(m, "trc")
+
+
 def analyze_conductor(stackup: dict, structure: dict, *, axis: str = "F-2", estimator: str = "E-C",
                       level: int = 0, max_nodes: int | None = None, time_s: float | None = None,
-                      width_check: bool = False, face_shares: bool = False) -> dict:
+                      width_check: bool = False, face_shares: bool = False, one_mesh: bool = False) -> dict:
     """R and L per point and mode (module docstring). ``axis`` F-2 or F-1; ``estimator`` E-C (the companion estimate,
     the product's, level 0 only), E-R (the residual estimate) or E-2L (the two-level estimate; both for studies);
     ``level`` the mesh level (0 the product's); ``max_nodes`` the node limit of every mesh (None: `NODE_CEILING`);
@@ -562,7 +722,8 @@ def analyze_conductor(stackup: dict, structure: dict, *, axis: str = "F-2", esti
     first; ``width_check`` the return-width mark of the product's call, **off by default** because of its time cost
     (off, every point's marks read `not_checked` and no 2W solve runs); ``face_shares`` (the rough call's sections;
     **off by default**, so a call without it is unchanged): each reported point's mode also carries "P", its loss per
-    physical face (`section_faces` order, in the result's "faces")."""
+    physical face (`section_faces` order, in the result's "faces"); ``one_mesh`` every point of the product's call on
+    the mesh of its highest point (no band edge), with the one-mesh factors `ONE_MESH_F`."""
     if axis not in AXES:
         raise InvalidInputError("axis", f"must be one of {AXES}")
     if estimator not in ESTIMATORS:
@@ -578,9 +739,11 @@ def analyze_conductor(stackup: dict, structure: dict, *, axis: str = "F-2", esti
         raise InvalidInputError("settings.width_check", "must be true or false")
     if not isinstance(face_shares, bool):
         raise InvalidInputError("face_shares", "must be true or false")
+    if not isinstance(one_mesh, bool):
+        raise InvalidInputError("settings.one_mesh", "must be true or false")
     with threadpool_limits(limits=1, user_api="blas"):
         return _analyze(stackup, structure, axis, estimator, level,
-                        NODE_CEILING if max_nodes is None else max_nodes, time_s, width_check, face_shares)
+                        NODE_CEILING if max_nodes is None else max_nodes, time_s, width_check, face_shares, one_mesh)
 
 
 class _WideNodes(Exception):
@@ -593,27 +756,27 @@ def _why(exc: Exception) -> str:
     return exc.gmsh_message if isinstance(exc, MeshError) else str(exc)
 
 
-def band_edge(freqs: tuple[float, ...]) -> float | None:
+def band_edge(freqs: tuple[float, ...], one_mesh: bool = False) -> float | None:
     """The two-mesh split's edge: `BAND_EDGE_HZ` when the call has points below and
-    above it, else None (one mesh)."""
-    return BAND_EDGE_HZ if freqs[0] < BAND_EDGE_HZ < freqs[-1] else None
+    above it, else None (one mesh; always for a call that asks for one mesh)."""
+    return BAND_EDGE_HZ if not one_mesh and freqs[0] < BAND_EDGE_HZ < freqs[-1] else None
 
 
-def both_walls_at(freqs: tuple[float, ...]) -> tuple[float, ...] | None:
+def both_walls_at(freqs: tuple[float, ...], one_mesh: bool = False) -> tuple[float, ...] | None:
     """The three-point wall set: the points solved with both walls (`WALL_SET_HZ`), else None (both walls at every
     point). (i) the call holds all three; (ii) the call is on two meshes and m > 6 − k, m its points and k those of the
     three among them: the missing ones are then auxiliary points and m + 6 − k level-0 wall solves replace 2m."""
     k = sum(f in freqs for f in WALL_SET_HZ)
-    if k == len(WALL_SET_HZ) or (band_edge(freqs) is not None and len(freqs) > 2 * len(WALL_SET_HZ) - k):
+    if k == len(WALL_SET_HZ) or (band_edge(freqs, one_mesh) is not None and len(freqs) > 2 * len(WALL_SET_HZ) - k):
         return WALL_SET_HZ
     return None
 
 
-def auxiliary_points(freqs: tuple[float, ...]) -> tuple[float, ...]:
+def auxiliary_points(freqs: tuple[float, ...], one_mesh: bool = False) -> tuple[float, ...]:
     """The points solved beside the call's own and not reported, ascending: the three-point wall set's missing ones and
     the band edge. All lie on the low mesh; none for a call that holds DC, 1 MHz and 100 MHz."""
-    aux = set(both_walls_at(freqs) or ())
-    edge = band_edge(freqs)
+    aux = set(both_walls_at(freqs, one_mesh) or ())
+    edge = band_edge(freqs, one_mesh)
     if edge is not None:
         aux.add(edge)
     return tuple(sorted(aux - set(freqs)))
@@ -639,11 +802,11 @@ def support_gaps(f: float, members: Iterable[float], top: float) -> list[tuple[f
     return gaps
 
 
-def support_points(freqs: tuple[float, ...]) -> dict[str, tuple[float, ...]]:
+def support_points(freqs: tuple[float, ...], one_mesh: bool = False) -> dict[str, tuple[float, ...]]:
     """The auxiliary support points of the product's call per mesh ("low" / "full", only meshes that need any),
     ascending: the intervals of `support_gaps` over the call's points of the mesh, taken from the lowest upper end, each
     served by its upper end unless a point already chosen lies in it. {} for a call on the 12-point grid."""
-    edge, tol = band_edge(freqs), 1.0 + ENVELOPE_REL_TOL
+    edge, tol = band_edge(freqs, one_mesh), 1.0 + ENVELOPE_REL_TOL
     pos = [f for f in freqs if f > 0.0]
     if edge is None:
         lists = {"full": (pos, pos, mesh_top(freqs))}
@@ -688,12 +851,13 @@ def r_envelope(freqs: list[float], raw: list[float]) -> list[float]:
 
 
 def _product_estimates(points: list[dict], mesh_of: list[str], edge: float | None, low_edge: dict | None,
-                       high_edge: dict | None, no_est: set[str], support: dict) -> None:
+                       high_edge: dict | None, no_est: set[str], support: dict, factors: dict | None = None) -> None:
     """E-C's estimates of the product's call, written into the points' modes: est(L) = F_L · raw_L; est(R) = F_R · the
     envelope of raw_R, per mode and within one mesh's list: the low mesh's points, with an auxiliary edge (``low_edge``)
     as the last; the high mesh's own solve of the edge (``high_edge``) and its points; on both the auxiliary support
     points (``support`` {mesh: {f: {mode: raw_R}}}). ``mesh_of`` each point's mesh ("low" or "full"); ``no_est`` the
-    meshes without estimates."""
+    meshes without estimates; ``factors`` F_R and F_L (None: `COMPANION_F`)."""
+    f_x = COMPANION_F if factors is None else factors
     for mesh in ("low", "full"):
         pts = [p for p, name in zip(points, mesh_of, strict=True) if name == mesh]
         for m in (pts[0]["modes"] if pts else ()):
@@ -711,7 +875,7 @@ def _product_estimates(points: list[dict], mesh_of: list[str], edge: float | Non
             env = dict(zip(fs, r_envelope(fs, [raw[f] for f in fs]), strict=True))
             for p in pts:
                 q, e = p["modes"][m], env[p["f_hz"]]
-                q.update(env_R=e, est_R=COMPANION_F["R"] * e, est_L=COMPANION_F["L"] * q["raw_L"])
+                q.update(env_R=e, est_R=f_x["R"] * e, est_L=f_x["L"] * q["raw_L"])
 
 
 def _unsupported(points: list[dict], mesh_of: list[str], freqs: tuple[float, ...], edge: float | None, low_edge: dict | None,
@@ -745,9 +909,9 @@ def _truncation_term(points: list[dict], wall_set: tuple[float, ...], aux_gaps: 
 
 
 def _analyze(stackup: dict, structure: dict, axis: str, estimator: str, level: int, limit: int,
-             time_s: float | None, width_check: bool = False, face_shares: bool = False) -> dict:
+             time_s: float | None, width_check: bool = False, face_shares: bool = False, one_mesh: bool = False) -> dict:
     """The call, run to its end: `_steps` drained."""
-    g = _steps(stackup, structure, axis, estimator, level, limit, time_s, width_check, face_shares)
+    g = _steps(stackup, structure, axis, estimator, level, limit, time_s, width_check, face_shares, one_mesh=one_mesh)
     while True:
         try:
             next(g)
@@ -776,7 +940,8 @@ def conductor_steps(stackup: dict, structure: dict, *, max_nodes: int | None = N
 
 
 def _steps(stackup: dict, structure: dict, axis: str, estimator: str, level: int, limit: int,
-           time_s: float | None, width_check: bool = False, face_shares: bool = False, corner_radii: dict | None = None):
+           time_s: float | None, width_check: bool = False, face_shares: bool = False, corner_radii: dict | None = None,
+           one_mesh: bool = False):
     t0 = time.perf_counter()
     ls, freqs = prepare(stackup, structure)
     faces = section_faces(ls.section) if face_shares else None
@@ -800,10 +965,10 @@ def _steps(stackup: dict, structure: dict, axis: str, estimator: str, level: int
     specs = mode_specs(ls)
     product = axis == "F-2" and estimator == "E-C"
     levels = (level, level + 1) if estimator == "E-2L" else (level,)
-    edge = band_edge(freqs) if product else None
-    wall_set = both_walls_at(freqs) if product else None
-    aux = auxiliary_points(freqs) if product else ()
-    sup = support_points(freqs) if product else {}
+    edge = band_edge(freqs, one_mesh) if product else None
+    wall_set = both_walls_at(freqs, one_mesh) if product else None
+    aux = auxiliary_points(freqs, one_mesh) if product else ()
+    sup = support_points(freqs, one_mesh) if product else {}
     meshes: dict = {}
     mesh_s = 0.0
 
@@ -969,7 +1134,8 @@ def _steps(stackup: dict, structure: dict, axis: str, estimator: str, level: int
     if product:
         keys = (("low", "low"), ("full", None)) if edge is not None else (("full", None),)
         no_est = {name for name, key in keys if no_estimate(key)}
-        _product_estimates(points, mesh_of, edge, low_edge, high_edge, no_est, support)
+        _product_estimates(points, mesh_of, edge, low_edge, high_edge, no_est, support,
+                           ONE_MESH_F if one_mesh else None)
         if stopped:
             names = _unsupported(points, mesh_of, freqs, edge, low_edge, high_edge, support)
             if names:
@@ -1144,7 +1310,7 @@ def _steps(stackup: dict, structure: dict, axis: str, estimator: str, level: int
     return {"frequencies_hz": list(freqs), "points": points, "axis": axis, "estimator": estimator, "level": level,
             "meshes": {f"{k[0]}|{k[1]}": v for k, v in info.items()}, "mesh_s": mesh_s,
             "shared_mesh_s": shared_mesh_s, "wall_s": time.perf_counter() - t0, "warnings": warnings, "pair": ls.pair,
-            "complete": len(points) == len(freqs), "bands": bands,
+            "complete": len(points) == len(freqs), "bands": bands, **({"one_mesh": True} if one_mesh else {}),
             **({"faces": [{"cond": f["cond"], "cls": f["cls"]} for f in faces]} if faces is not None else {}),
             **({"corners": zoned} if zoned else {}),
             **({"width_s": width_mesh_s + width_s, "width_mesh_s": width_mesh_s, "width_meshes": width_meshes}

@@ -22,7 +22,7 @@ from scipy.constants import epsilon_0
 
 from cuzo.adapt.truncation import grounded_walls
 from cuzo.api import analyze
-from cuzo.errors import InvalidInputError
+from cuzo.errors import InvalidInputError, UnsupportedStructureError
 from cuzo.fem.elements import p1_gradients, p2_gradients_at
 from cuzo.fem.solve import unit_potentials
 from cuzo.fem.space import function_space, stiffness_matrix
@@ -53,8 +53,15 @@ def field_map(stackup: dict, structure: dict, settings: dict | None = None) -> d
 
     The two solves per mode on the final mesh come after the analysis and are outside its time budget. Raises what
     `analyze()` raises, and InvalidInputError for a structure with ``solve.frequencies_hz``."""
-    if validate_structure(structure).frequencies_hz is not None:
+    st = validate_structure(structure)
+    if st.frequencies_hz is not None:
         raise InvalidInputError("structure.solve.frequencies_hz", "field_map takes a lossless call; leave the frequencies out")
+    if st.broadside_layer is not None:
+        raise UnsupportedStructureError("field_map of a broadside pair is not supported yet")
+    if st.w2 is not None and st.w2 != st.w and not st.more:
+        raise UnsupportedStructureError("field_map of a pair of two widths is not supported yet")
+    if st.more:
+        raise UnsupportedStructureError("field_map of three or four lines is not supported yet")
     solved: list = []
     result = analyze(stackup, structure, settings, _sink=solved)
     modes = {}

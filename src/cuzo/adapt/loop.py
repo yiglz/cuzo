@@ -119,12 +119,13 @@ class AdaptResult:
     stop: str = ""  # why the loop stopped: converged | truncation | iterations | nodes | time
 
 
-# Excitation patterns per number of signal nets: a single line, or the odd and even modes of
-# a symmetric pair. A modal solution φ_m = Σ w_i φ_i has energy wᵀCw = |w|²·C_mode, so the
-# capacitance error identity holds per mode with C_mode = wᵀCw/|w|².
+# Excitation patterns per number of signal nets: a single line, the odd and even modes of
+# a pair, or each trace alone (the others grounded) for three or four traces. A modal solution φ_m = Σ w_i φ_i has
+# energy wᵀCw = |w|²·C_mode, so the capacitance error identity holds per mode with C_mode = wᵀCw/|w|².
 MODES = {
     1: (("line", np.array([1.0])),),
     2: (("odd", np.array([1.0, -1.0])), ("even", np.array([1.0, 1.0]))),
+    **{n: tuple((f"line_{i + 1}", np.eye(n)[i]) for i in range(n)) for n in (3, 4)},
 }
 
 
@@ -141,6 +142,8 @@ def _estimates(rel: dict[str, tuple[float, float]]) -> dict[str, float]:
     if "line" in rel:
         r, r0 = rel["line"]
         return {"z0": 0.5 * (r + r0), "eps_eff": r + r0}
+    if "odd" not in rel:  # three or four traces: each trace alone, its impedance and εeff
+        return {k: v for name, (r, r0) in rel.items() for k, v in ((f"z_{name}", 0.5 * (r + r0)), (f"eps_eff_{name}", r + r0))}
     (ro, r0o), (re, r0e) = rel["odd"], rel["even"]
     eps_o, eps_e = ro + r0o, re + r0e
     return {"z_odd": 0.5 * (ro + r0o), "z_even": 0.5 * (re + r0e), "z_diff": 0.5 * (ro + r0o),
@@ -225,8 +228,13 @@ def node_limit(s: AdaptSettings) -> tuple[int, str]:
 
 
 def _gate(est: dict[str, float]) -> float:
-    """The estimate the tolerances apply to: Z0, or the larger of Zodd and Zeven for a pair."""
-    return est["z0"] if "z0" in est else max(est["z_odd"], est["z_even"])
+    """The estimate the tolerances apply to: Z0, the larger of Zodd and Zeven for a pair, or for three or four traces
+    the largest impedance estimate of a trace alone."""
+    if "z0" in est:
+        return est["z0"]
+    if "z_odd" in est:
+        return max(est["z_odd"], est["z_even"])
+    return max(v for k, v in est.items() if k.startswith("z_line_"))
 
 
 TruncationHook = Callable[[Level], tuple[dict[str, tuple[float, float]] | None, str]]

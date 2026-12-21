@@ -24,6 +24,7 @@ from dataclasses import dataclass
 
 from cuzo.errors import InvalidInputError, UnsupportedStructureError
 from cuzo.geometry.families import ResolvedStripline
+from cuzo.geometry.loss import conductor_span, general_line, plane_distance, trace_edges
 from cuzo.mesh.conductor import N_FAR, Quad, Section
 
 # The families whose conductor section the solve builds. coated_ms and embedded_ms: the conductor solve treats the
@@ -31,7 +32,7 @@ from cuzo.mesh.conductor import N_FAR, Quad, Section
 # is that of the uncoated, uncovered line with the same conductors. Layered lines resolve to surface_ms / sym_sl /
 # offset_sl. gcpw: with a finite `w_gnd` only; the coplanar grounds and the plane are one conductor of several pieces
 # with one voltage gradient.
-FAMILIES = ("surface_ms", "sym_sl", "offset_sl", "coated_ms", "embedded_ms", "gcpw")
+FAMILIES = ("surface_ms", "sym_sl", "offset_sl", "coated_ms", "embedded_ms", "gcpw", "broadside_sl")
 WIDE_GROUND = ("conductor loss needs a finite coplanar ground width (structure.w_gnd): with grounds that reach the box's "
                "walls, R and L have no finite limit")
 UNEQUAL_NET = "conductor loss: coplanar grounds and a plane of different conductivity are not supported yet"
@@ -46,6 +47,9 @@ class LineSection:
     pair: bool
     box_half_side: float  # R (m)
     coplanar: bool = False  # coplanar grounds (gcpw): conductor 1's pieces include them
+    # A general line (`general_section`): the whole section, traces 0 … n − 1, the return conductor n
+    general: bool = False
+    n: int = 1
 
 
 def conductivities(stackup: dict, signal_id: str, plane_ids: tuple[str, ...]) -> dict[str, float]:
@@ -67,7 +71,10 @@ def conductivities(stackup: dict, signal_id: str, plane_ids: tuple[str, ...]) ->
 
 def line_section(r: ResolvedStripline, planes_um: list[dict], sigma_by_layer: dict[str, float], signal_id: str,
                  um: float) -> LineSection:
-    """The half cross-section in metres (``um`` = metres per µm: the caller's one unit conversion)."""
+    """The half cross-section in metres (``um`` = metres per µm: the caller's one unit conversion); a general line's
+    whole section (`general_section`)."""
+    if r.family in FAMILIES and general_line(r):
+        return general_section(r, planes_um, sigma_by_layer, signal_id, um)
     if r.family not in FAMILIES:
         raise UnsupportedStructureError(f"conductor loss: family {r.family} is not supported yet "
                                         f"(supported: {', '.join(FAMILIES)}, single or coupled)")
@@ -134,3 +141,85 @@ def line_section(r: ResolvedStripline, planes_um: list[dict], sigma_by_layer: di
         caps = (*caps, (x_gap, x0, h, h + t, (x0 - x_gap) / N_FAR))
     sec = Section(tuple(quads), (0.0, R, yc - R, yc + R), symmetric=True, caps=caps)
     return LineSection(sec, d_min, sigma, pair, R, coplanar)
+
+
+def general_section(r: ResolvedStripline, planes_um: list[dict], sigma_by_layer: dict[str, float], signal_id: str,
+                    um: float) -> LineSection:
+    """The whole cross-section of a general line in metres: a pair of two widths, three or four traces, a broadside
+    pair. Every trace its own conductor 0 … n − 1 in the matrices' order (`loss.trace_edges`), the return planes and a
+    gcpw's coplanar grounds conductor n. The planes centred on the conductors' span; the box a square of half-side 4W
+    centred on the span's centre, halfway between the lowest and the highest conductor surface; no symmetry line.
+    Field caps: each gap between two traces gap / (2·N_FAR), the half-gap cell of a symmetric pair; a coplanar gap
+    g / N_FAR; a broadside pair's traces, where they overlap in x, h_mid / (2·N_FAR) between them (a choice by analogy
+    with a gap)."""
+    traces = trace_edges(r)
+    n = len(traces)
+    layer_of = list(r.trace_layer_ids) if r.trace_layer_ids else [signal_id] * n
+    if r.trace_layer_ids and not r.signal_lower:
+        layer_of.reverse()  # the matrices' order: the trace on the signal layer first
+    sigma = {k: sigma_by_layer[layer_of[k]] for k in range(n)}
+    plane_sig = {sigma_by_layer[p["layer"]] for p in planes_um}
+    if len(plane_sig) != 1:
+        raise UnsupportedStructureError("conductor loss: return planes of different conductivity are not supported yet")
+    sigma[n] = plane_sig.pop()
+    coplanar = r.family == "gcpw"
+    if coplanar and r.w_gnd is None:
+        raise UnsupportedStructureError(WIDE_GROUND)
+    if coplanar and any(sigma[k] != sigma[n] for k in range(n)):
+        raise UnsupportedStructureError(UNEQUAL_NET)
+    sx0, sx1 = conductor_span(r)
+    xc = 0.5 * (sx0 + sx1) * um
+    t_rs = [p["thickness"] * um for p in planes_um]
+    quads, feats, caps = [], [], []
+    etch = []
+    for k, (x, w, top, y, t) in enumerate(traces):
+        x, w, top, y, t = (v * um for v in (x, w, top, y, t))
+        e = (w - top) / 2
+        etch.append(e)
+        quads.append(((x, y), (x + w, y), (x + w - e, y + t), (x + e, y + t)))
+        feats += [x, x + w]
+    d_min = min(*(abs(q[2][0] - q[3][0]) for q in quads), *(traces[k][4] * um for k in range(n)), *t_rs)
+    grounds = []
+    if coplanar:
+        g, wg = r.g * um, r.w_gnd * um
+        h, t = traces[0][3] * um, traces[0][4] * um
+        left, right = quads[0][0][0], quads[-1][1][0]
+        e0, e1 = etch[0], etch[-1]
+        gl = ((left - g - wg, h), (left - g, h), (left - g - e0, h + t), (left - g - wg, h + t))
+        gr = ((right + g, h), (right + g + wg, h), (right + g + wg, h + t), (right + g + e1, h + t))
+        grounds = [(gl, (0, 1)), (gr, (0, 3))]
+        d_min = min(d_min, wg - max(e0, e1))
+        feats += [left - g - wg, left - g, right + g, right + g + wg]
+        caps += [(left - g, left, h, h + t, g / N_FAR), (right, right + g, h, h + t, g / N_FAR)]
+    out = [Quad(v, k, (True, True, True, True), (0, 1), cap=(d_min / 6.0,) * 4)  # type: ignore[arg-type]
+           for k, v in enumerate(quads)]
+    out += [Quad(v, n, (True, True, True, True), src, cap=(0.0, d_min / 6.0, 0.0, d_min / 6.0), signal=False)
+            for v, src in grounds]  # type: ignore[arg-type]
+    if r.family != "broadside_sl":  # the gaps between neighbouring traces, left to right
+        for a, b in zip(quads, quads[1:]):
+            caps.append((a[1][0], b[0][0], a[0][1], a[2][1], (b[0][0] - a[1][0]) / (2 * N_FAR)))
+    else:  # between the traces where they overlap in x
+        lo, hi = sorted(quads, key=lambda v: v[0][1])
+        x0, x1 = max(lo[0][0], hi[0][0]), min(lo[1][0], hi[1][0])
+        if x1 > x0:
+            caps.append((x0, x1, lo[2][1], hi[0][1], (hi[0][1] - lo[2][1]) / (2 * N_FAR)))
+    two = len(planes_um) == 2
+    b = plane_distance(r) * um if two else 0.0
+    for p, t_r in zip(planes_um, t_rs):
+        wp = p["width"] * um
+        upper = two and p is planes_um[1]
+        y0 = b if upper else -t_r
+        v = ((xc - wp / 2, y0), (xc + wp / 2, y0), (xc + wp / 2, y0 + t_r), (xc - wp / 2, y0 + t_r))
+        if upper:  # the facing face is the bottom (edge 0), from its left end
+            f0 = tuple(sorted(x - (xc - wp / 2) for x in feats))
+            out.append(Quad(v, n, (True, True, True, True), (0, 1), features=(f0, (), (), ()),
+                            cap=(0.0, d_min / 6.0, 0.0, d_min / 6.0), signal=False))  # type: ignore[arg-type]
+        else:  # the facing face is the top (edge 2), from its right end
+            f2 = tuple(sorted((xc + wp / 2) - x for x in feats))
+            out.append(Quad(v, n, (True, True, True, True), (2, 1), features=((), (), f2, ()),
+                            cap=(0.0, d_min / 6.0, 0.0, d_min / 6.0), signal=False))  # type: ignore[arg-type]
+    top = max(y for q in quads for _, y in q)
+    yc = 0.5 * (-t_rs[0] + (b + t_rs[1] if two else top))
+    R = BOX_PER_WIDTH * max(p["width"] for p in planes_um) * um
+    sec = Section(tuple(out), (xc - R, xc + R, yc - R, yc + R), symmetric=False, caps=tuple(caps))
+    return LineSection(sec, d_min, sigma, False, R, coplanar, general=True, n=n)

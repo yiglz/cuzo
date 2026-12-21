@@ -71,7 +71,7 @@ from cuzo.adapt.loop import AdaptSettings, evaluate_fixed
 from cuzo.adapt.truncation import dirichlet_wall_capacitances
 from cuzo.api import (Solved, budget_class, half_problem, microstrip_meshing, phase8_family, resolved_si, solve,
                            stripline_meshing)
-from cuzo.errors import InvalidInputError, MeshError, SolverError, TargetUnreachableError
+from cuzo.errors import InvalidInputError, MeshError, SolverError, TargetUnreachableError, UnsupportedStructureError
 from cuzo.geometry._fields import check_keys, one_of, positive, require_dict
 from cuzo.geometry.builder import (CoplanarSI, StriplineSI, build_coplanar, build_microstrip, build_stripline,
                                        mirror_symmetric, with_values)
@@ -975,6 +975,12 @@ def synthesize(stackup: dict, structure: dict, settings: dict | None = None, *, 
     prepare()
     t0 = time.perf_counter()
     refuse_reference(stackup, SYNTHESIS_REFUSAL, laminates)  # synthesis is lossless
+    if isinstance(structure, dict) and structure.get("broadside_layer") is not None:
+        raise UnsupportedStructureError("synthesis of a broadside pair is not supported yet")
+    if isinstance(structure, dict) and structure.get("w2") not in (None, structure.get("w")):
+        raise UnsupportedStructureError("synthesis of a pair of two widths is not supported yet")
+    if isinstance(structure, dict) and structure.get("widths") is not None:
+        raise UnsupportedStructureError("synthesis of three or four lines is not supported yet")
     resolved, _ = resolve_settings(settings)
     req = _request(stackup, structure)
     if req.phase8 or req.cpw:  # the family's analysis budget: the final reserve and the total

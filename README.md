@@ -14,7 +14,7 @@ cuzo is a 2D quasi-static field solver for PCB transmission-line cross-sections.
 - Files for circuit simulators: Touchstone, W-element and CSV, on a dense frequency grid.
 - Sweeps over one or two inputs, and the potential and electric field of each mode.
 
-The structure families are `surface_ms`, `coated_ms`, `embedded_ms`, `sym_sl`, `offset_sl`, `cpw` and `gcpw`: surface, coated and embedded microstrip, symmetric and offset stripline, and coplanar waveguide with and without a ground plane, as single lines and pairs, with rectangular or trapezoidal traces. Every result carries its own error estimates, converged flags and warnings.
+The structure families are `surface_ms`, `coated_ms`, `embedded_ms`, `sym_sl`, `offset_sl`, `cpw` and `gcpw`: surface, coated and embedded microstrip, symmetric and offset stripline, and coplanar waveguide with and without a ground plane, as single lines, pairs, pairs of two widths and three or four traces side by side, with rectangular or trapezoidal traces; and `broadside_sl`, a pair with one trace on each of two signal layers between two planes. Every result carries its own error estimates, converged flags and warnings.
 
 ## What cuzo brings
 
@@ -84,7 +84,7 @@ These blocks go on from the example above, with a pair on smooth copper.
 
 ### Files for circuit simulators
 
-`solve_frequencies` lists the frequencies to solve, `analyze` solves them, and `cuzo.export` writes the line at any frequency up to the highest one: S-parameters of a length of line as Touchstone, or R, L, G and C per metre as a W-element table or CSV. Each file states its largest error estimates and what the interpolation adds.
+`solve_frequencies` lists the frequencies to solve, `analyze` solves them, and `cuzo.export` writes the line at any frequency up to the highest one: S-parameters of a length of line as Touchstone, or R, L, G and C per metre as a W-element table or CSV. Each file states its largest error estimates and what the interpolation adds. The setting `one_mesh` solves every frequency on one conductor mesh, so R and L run through 100 MHz without a step.
 
 ```python
 from cuzo.export import write_csv, write_touchstone, write_w_element
@@ -92,7 +92,8 @@ from cuzo.grid import solve_frequencies
 
 smooth = {**stackup, "layers": [{k: v for k, v in layer.items() if k != "roughness"} for layer in stackup["layers"]]}
 pair = {"schema": "structure-v0", "signal_layer": "S", "w": 100.0, "coupled": True, "s": 120.0}
-solved = analyze(smooth, {**pair, "solve": {"mode": "analyze", "frequencies_hz": solve_frequencies(20e9)}})
+solved = analyze(smooth, {**pair, "solve": {"mode": "analyze", "frequencies_hz": solve_frequencies(20e9)}},
+                 {"one_mesh": True})
 
 grid = [k * 1e7 for k in range(2001)]  # 0 to 20 GHz in steps of 10 MHz
 write_touchstone(solved, length=50_000.0, path="pair.s4p", frequencies_hz=grid)  # 50 mm of line
@@ -151,6 +152,37 @@ print(f"{odd['potential'].max():.0f} V on the trace, {odd['potential'].min():.0f
 1 V on the trace, 0 V on the plane
 ```
 
+### Pairs of two widths, broadside pairs and three or four traces
+
+`w2` gives a pair's second trace its own width, `widths` and `gaps` place three or four traces side by side, and `broadside_layer` puts a pair's second trace on another signal layer. These lines return the C, L and characteristic-impedance matrices, each mode's εeff, delay and voltages, and the skew between the modes, each with its estimate; a pair also returns Zdiff and Zcomm. With conductor loss they return the R, L, G and C matrices at every frequency, and `cuzo.export` writes their S-parameters of 2N ports and tables of every matrix entry.
+
+```python
+asym = analyze(smooth, {**pair, "w2": 150.0})["outputs"]
+print(f"Zdiff = {asym['z_diff']:.1f} ohm, Zcomm = {asym['z_comm']:.1f} ohm, skew {asym['skew_ps_per_mm']:.2f} ps/mm")
+
+three = {"schema": "structure-v0", "signal_layer": "S", "coupled": True,
+         "widths": [100.0, 80.0, 100.0], "gaps": [120.0, 120.0]}
+modes = analyze(smooth, three)["outputs"]["modes"]
+print("eps_eff of the modes:", ", ".join(f"{m['eps_eff']:.3f}" for m in modes))
+
+copper = {"kind": "copper", "thickness": 18.0, "conductivity": 5.8e7}
+core = {"kind": "dielectric", "subtype": "core", "material": stackup["layers"][1]["material"]}
+broad = {"schema": "stackup-v0", "layers": [
+    {"id": "P1", "role": "plane", **copper}, {"id": "D1", "thickness": 150.0, **core},
+    {"id": "S1", "role": "signal", **copper}, {"id": "D2", "thickness": 120.0, **core},
+    {"id": "S2", "role": "signal", **copper}, {"id": "D3", "thickness": 150.0, **core},
+    {"id": "P2", "role": "plane", **copper}]}
+side = analyze(broad, {"schema": "structure-v0", "signal_layer": "S1", "broadside_layer": "S2", "coupled": True,
+                       "w": 100.0})["outputs"]
+print(f"broadside: Zdiff = {side['z_diff']:.1f} ohm, Zcomm = {side['z_comm']:.1f} ohm")
+```
+
+```
+Zdiff = 97.9 ohm, Zcomm = 33.5 ohm, skew 0.67 ps/mm
+eps_eff of the modes: 2.357, 2.678, 3.275
+broadside: Zdiff = 77.5 ohm, Zcomm = 40.2 ohm
+```
+
 ## Install
 
 From a clone of this repository, with Python 3.12:
@@ -195,6 +227,12 @@ cuzo is free software under the GNU General Public License, version 3 or later (
 Copyright (C) 2026 Yiğit Gölebatmaz
 
 ## Release notes
+
+### 1.4.0
+
+- New: broadside-coupled pairs in stripline (`broadside_layer`), pairs of two widths (`w2`) and three or four traces side by side (`widths`, `gaps`), lossless and lossy, with their matrices, modes, skew and estimates. Their default time budget is set per family, from 2 s to 64 s.
+- New: `cuzo.export` writes their S-parameters of 2N ports, a pair's mixed mode with its conversion terms, and W-element and CSV tables of every matrix entry.
+- New: the setting `one_mesh` solves a lossy call on one conductor mesh, so R and L have no step at 100 MHz; its error estimates have their own calibration.
 
 ### 1.3.0
 

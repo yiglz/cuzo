@@ -7,7 +7,9 @@ builder: the slabs below the trace (h, er_below), beside it (t, er_fill) and abo
 need not be equal.
 
 Edge-coupled pair (s = edge-to-edge gap): traces at x ∈ [−s/2 − w, −s/2] (net 1) and
-[s/2, s/2 + w] (net 2); side walls at x = ±(s/2 + w + side_margin). Half domain (x ≥ 0,
+[s/2, s/2 + w2] (net 2; w2 = w unless the pair has two widths); side walls at x = ±(s/2 + max(w, w2) + side_margin).
+Three or four traces side by side (``more``): the first two as a pair, each further trace (net 3, 4) its gap beyond the
+previous one; the walls the side margin beyond the farther outer edge on both sides. Half domain (x ≥ 0,
 one trace, net 1): the symmetry plane x = 0 is an electric wall (φ = 0, odd mode) or a
 magnetic wall (∂φ/∂n = 0, even mode), so the half-domain capacitance of the trace is
 C_odd = C11 − C12 or C_even = C11 + C12 directly.
@@ -19,6 +21,11 @@ the trace), whose pieces are overlay dielectrics that the mesher unites into one
 
 Coplanar lines: cpw / gcpw (``CoplanarSI``, ``build_coplanar``, ``build_coplanar_half``): coplanar grounds as
 conductors on the ground net, "wide" grounds to the box side walls.
+
+Broadside-coupled stripline (``BroadsideSI``, ``build_broadside``, ``build_broadside_half``): the lower trace at y = h, the
+upper one h_mid above the lower one's top face, their centres at x = −dx/2 and +dx/2; planes at y = 0 and y = b. With
+dx = 0 both traces lie across x = 0, so the half x ≥ 0 with a magnetic wall at x = 0 holds both, each its own net: its
+2 × 2 Maxwell matrix is half the section's.
 """
 
 from dataclasses import dataclass, replace
@@ -47,6 +54,9 @@ class StriplineSI:
     slabs_below: SlabsSI | None = None  # several slabs (sum h), from the trace down; None: one slab
     slabs_above: SlabsSI | None = None  # several slabs (sum h_top), from the trace up; None: one slab
     split: "Split" = ()  # slab groups kept apart from equal-εr neighbours (`_merge_named`); () for every other input
+    w2: float | None = None  # a pair of two widths: the second trace's bottom width; None: w
+    w_top2: float | None = None  # its top width (trapezoid); None for a rectangle
+    more: "Traces" = ()  # three or four traces: the traces after the second
 
     @property
     def b(self) -> float:
@@ -55,6 +65,8 @@ class StriplineSI:
 
 
 Split = tuple[frozenset[str], ...]  # groups of named pieces (B0…, F, A0… / C0…, AIR)
+# The traces after a pair's second, left to right: (gap to the left neighbour, bottom width, top width or None), m.
+Traces = tuple[tuple[float, float, float | None], ...]
 
 
 def _merge_named(pieces: list[tuple[float, float, float, str]], split: Split) -> list[tuple[float, float, float, set]]:
@@ -93,6 +105,48 @@ def _merge_slabs(slabs: list[tuple[float, float, float]]) -> list[tuple[float, f
         else:
             merged.append((y0, y1, er))
     return merged
+
+
+def second(g):
+    """The geometry seen by a pair's second trace (at larger x): its own widths; ``g`` itself when both traces are alike."""
+    return g if g.w2 is None else replace(g, w=g.w2, w_top=g.w_top2, w2=None, w_top2=None)
+
+
+def outer_width(g) -> float:
+    """The wider trace's bottom width (w for a single line or a pair of equal widths)."""
+    return g.w if g.w2 is None else max(g.w, g.w2)
+
+
+def trace_starts(g) -> list:
+    """(geometry seen by the trace, x of its bottom-left corner) for each trace, left to right: one line centred on
+    x = 0; a pair's gap centred on x = 0; three or four traces, the further ones each its gap beyond the previous one."""
+    if g.s is None:
+        return [(g, -g.w / 2)]
+    out = [(g, -g.s / 2 - g.w), (second(g), g.s / 2)]
+    x = g.s / 2 + out[1][0].w
+    for gap, w, w_top in g.more:
+        out.append((replace(g, w=w, w_top=w_top, w2=None, w_top2=None, more=()), x + gap))
+        x += gap + w
+    return out
+
+
+def half_span(g) -> float:
+    """The farther outer trace edge from x = 0 (bottom)."""
+    if not g.more:
+        return g.w / 2 if g.s is None else g.s / 2 + outer_width(g)
+    gk, x0 = trace_starts(g)[-1]
+    return max(g.s / 2 + g.w, x0 + gk.w)
+
+
+def gap_cuts(g) -> tuple[float, ...]:
+    """The construction lines of an open whole box with two or more traces: one through each gap's centre (a pair:
+    `PAIR_CUT`)."""
+    if g.s is None:
+        return ()
+    if not g.more:
+        return PAIR_CUT
+    starts = trace_starts(g)
+    return tuple(0.5 * (a[1] + a[0].w + b[1]) for a, b in zip(starts, starts[1:]))
 
 
 def trace_shape(g: "StriplineSI | MicrostripSI", x0: float) -> Rect | Segment | Polygon:
@@ -148,8 +202,8 @@ def build_stripline(g: StriplineSI, side_margin: float, side_wall: Literal["neum
         x = g.w / 2 + side_margin
         conductors = (Conductor(_trace(g, -g.w / 2), SIGNAL),)
     else:
-        x = g.s / 2 + g.w + side_margin
-        conductors = (Conductor(_trace(g, -g.s / 2 - g.w), 1), Conductor(_trace(g, g.s / 2), 2))
+        x = half_span(g) + side_margin
+        conductors = tuple(Conductor(_trace(gk, x0), k + 1) for k, (gk, x0) in enumerate(trace_starts(g)))
     return Problem2D(
         dielectrics=tuple(Dielectric(Rect(-x, y0, x, y1), er) for y0, y1, er in _slabs(g)),
         conductors=conductors,
@@ -194,6 +248,9 @@ class MicrostripSI:
     cover: SlabsSI | None = None  # embedded cover above the trace layer, from the trace up
     mask: "MaskSI | None" = None  # conformal mask (coated microstrip)
     split: "Split" = ()  # slab groups kept apart from equal-εr neighbours (`_merge_named`); () for every other input
+    w2: float | None = None  # a pair of two widths: the second trace's bottom width; None: w
+    w_top2: float | None = None  # its top width (trapezoid); None for a rectangle
+    more: "Traces" = ()  # three or four traces: the traces after the second
 
     @property
     def stack_top(self) -> float:
@@ -213,8 +270,15 @@ class MicrostripSI:
 
     @property
     def footprint(self) -> float:
-        """Half-width of the conductors: outer trace edge from the centre."""
-        return self.w / 2 if self.s is None else self.s / 2 + self.w
+        """Half-width of the conductors: the farther outer trace edge from the centre."""
+        return half_span(self)
+
+
+# The construction line of an open pair's whole box: the vertical line x = 0 through the gap's centre, where each
+# symmetry half has its wall. Without it the long thin layers (substrate, cover) run unbroken across the whole box, and
+# the mesher left angles far below the 20° limit next to the traces in boxes whose halves mesh cleanly; with it the
+# whole box meshes like its two halves side by side.
+PAIR_CUT = (0.0,)
 
 
 def build_microstrip(g: MicrostripSI, side_margin: float, top_margin: float,
@@ -225,7 +289,7 @@ def build_microstrip(g: MicrostripSI, side_margin: float, top_margin: float,
     and the top wall at y = h + t + top_margin are artificial (``Problem2D.walls``): the
     adaptive loop brackets them with flux-free (Neumann) and grounded (Dirichlet) walls.
     Horizontal slabs span the full box width, so layers added later (mask, cover) fit the
-    same box.
+    same box. A pair's box has a construction line at the gap's centre x = 0 (`PAIR_CUT`).
     """
     if side_margin <= 0 or top_margin <= 0:
         raise ValueError("box margins must be > 0")
@@ -235,7 +299,7 @@ def build_microstrip(g: MicrostripSI, side_margin: float, top_margin: float,
     if g.s is None:
         conductors = (Conductor(_ms_trace(g, -g.w / 2), SIGNAL),)
     else:
-        conductors = (Conductor(_ms_trace(g, -g.s / 2 - g.w), 1), Conductor(_ms_trace(g, g.s / 2), 2))
+        conductors = tuple(Conductor(_ms_trace(gk, x0), k + 1) for k, (gk, x0) in enumerate(trace_starts(g)))
     side = Neumann() if wall == "neumann" else Dirichlet(GROUND)
     return Problem2D(
         dielectrics=(*(Dielectric(Rect(-x, y0, x, y1), er, thin_gap=thin) for y0, y1, er, thin in slabs),
@@ -244,6 +308,7 @@ def build_microstrip(g: MicrostripSI, side_margin: float, top_margin: float,
         outer={"bottom": Dirichlet(GROUND), "top": side, "left": side, "right": side},
         length_scale=g.length_scale,
         walls=("left", "right", "top"),
+        cuts=gap_cuts(g),
     )
 
 
@@ -360,15 +425,15 @@ def _mask_pieces(g: MicrostripSI, x: float, half: bool) -> tuple[Dielectric, ...
     if g.mask is None:
         return ()
     m, h = g.mask, g.h
-    starts = [-g.w / 2] if g.s is None else [-g.s / 2 - g.w, g.s / 2]
-    coatings = [_coating(g, x0) for x0 in starts]
-    corners = [_top_corners(g, x0, c) for x0, c in zip(starts, coatings)]
+    starts = trace_starts(g)
+    coatings = [_coating(gg, x0) for gg, x0 in starts]
+    corners = [_top_corners(gg, x0, c) for (gg, x0), c in zip(starts, coatings)]
     shapes: list[Rect | Polygon] = [c for c in coatings if c is not None]
     left, right = corners[0][0], corners[-1][1]
     if m.on_substrate > 0:
         shapes += [Rect(-x, h, left, h + m.on_substrate), Rect(right, h, x, h + m.on_substrate)]
-    if g.s is not None and m.between_traces > 0 and corners[0][1] < corners[1][0]:
-        shapes.append(Rect(corners[0][1], h, corners[1][0], h + m.between_traces))
+    if g.s is not None and m.between_traces > 0:  # each gap
+        shapes += [Rect(a[1], h, b[0], h + m.between_traces) for a, b in zip(corners, corners[1:]) if a[1] < b[0]]
     if half:
         shapes = [c for c in (_clip_right(sh) for sh in shapes) if c is not None]
     return tuple(Dielectric(sh, m.er, overlay=True, thin_gap=True) for sh in shapes)  # a thin layer (thin_gap)
@@ -548,7 +613,8 @@ def mirror_symmetric(p: Problem2D, rel_tol: float = 1e-12) -> bool:
         ok = key(_mirror(c.shape)) == key(c.shape)
     elif len(signals) == 2:
         a, b = signals
-        ok = key(_mirror(a.shape)) == key(b.shape) and {a.net, b.net} == {1, 2}
+        ok = {a.net, b.net} == {1, 2} and (key(_mirror(a.shape)) == key(b.shape)  # an edge-coupled pair
+                                           or all(key(_mirror(c.shape)) == key(c.shape) for c in signals))  # broadside
     else:
         return False
     return ok and type(p.outer.get("left")) is type(p.outer.get("right"))
@@ -577,6 +643,9 @@ class CoplanarSI:
     w_gnd: float | None = None  # None: "wide", to the box side walls
     w_top: float | None = None
     er_air: float = 1.0
+    w2: float | None = None  # a pair of two widths: the second trace's bottom width; None: w
+    w_top2: float | None = None  # its top width (trapezoid); None for a rectangle
+    more: "Traces" = ()  # three or four traces: the traces after the second
 
     @property
     def length_scale(self) -> float:
@@ -585,8 +654,12 @@ class CoplanarSI:
 
     @property
     def trace_edge(self) -> float:
-        """Outer trace edge from the centre (bottom)."""
-        return self.w / 2 if self.s is None else self.s / 2 + self.w
+        """Outer trace edge from the centre (bottom): the right trace's (the second trace's for a pair of two widths, the
+        last trace's for three or four)."""
+        if self.more:
+            gk, x0 = trace_starts(self)[-1]
+            return x0 + gk.w
+        return self.w / 2 if self.s is None else self.s / 2 + (self.w if self.w2 is None else self.w2)
 
     @property
     def ground_inner(self) -> float:
@@ -596,8 +669,10 @@ class CoplanarSI:
     @property
     def footprint(self) -> float:
         """Half-width the open box is measured from: the outer ground edge for a finite w_gnd, the gap-facing ground
-        edge for wide grounds (which then reach the side wall). The side walls lie ``side_margin`` beyond it."""
-        return self.ground_inner + (self.w_gnd or 0.0)
+        edge for wide grounds (which then reach the side wall), the farther of the two sides for a pair of two widths.
+        The side walls lie ``side_margin`` beyond it."""
+        inner = self.ground_inner if self.w2 is None and not self.more else half_span(self) + self.g
+        return inner + (self.w_gnd or 0.0)
 
     @property
     def stack_top(self) -> float:
@@ -628,7 +703,7 @@ def build_coplanar(g: CoplanarSI, side_margin: float, top_margin: float,
                    wall: Literal["neumann", "dirichlet"] = "neumann") -> Problem2D:
     """Open cpw / gcpw truncated to a box: side walls at x = ±(footprint + side_margin), top
     wall at y = h + t + top_margin, and for cpw a bottom wall at y = −top_margin; every artificial wall is bracketed
-    by the adaptive loop (Neumann / grounded)."""
+    by the adaptive loop (Neumann / grounded). A pair's box has a construction line at x = 0 (`PAIR_CUT`)."""
     if side_margin <= 0 or top_margin <= 0:
         raise ValueError("box margins must be > 0")
     x = g.footprint + side_margin
@@ -637,14 +712,18 @@ def build_coplanar(g: CoplanarSI, side_margin: float, top_margin: float,
     if g.s is None:
         signals = (Conductor(trace_shape(g, -g.w / 2), SIGNAL),)
     else:
-        signals = (Conductor(trace_shape(g, -g.s / 2 - g.w), 1), Conductor(trace_shape(g, g.s / 2), 2))
-    grounds = (Conductor(_ground_shape(g, x, right=False), GROUND), Conductor(_ground_shape(g, x, right=True), GROUND))
+        signals = tuple(Conductor(trace_shape(gk, x0), k + 1) for k, (gk, x0) in enumerate(trace_starts(g)))
+    # the left ground faces the first trace, the right ground the last one (one etch factor: the same slope)
+    left = g if g.w2 is None and not g.more else replace(g, w2=None, w_top2=None, more=())
+    right = g if g.more else second(g) if g.w2 is not None else g
+    grounds = (Conductor(_ground_shape(left, x, right=False), GROUND), Conductor(_ground_shape(right, x, right=True), GROUND))
     return Problem2D(
         dielectrics=tuple(Dielectric(Rect(-x, y0, x, y1), er) for y0, y1, er in _cp_slabs(g, -top_margin, y_top)),
         conductors=(*signals, *grounds),
         outer={"bottom": Dirichlet(GROUND) if g.plane else side, "top": side, "left": side, "right": side},
         length_scale=g.length_scale,
         walls=("left", "right", "top") if g.plane else ("left", "right", "top", "bottom"),
+        cuts=gap_cuts(g),
     )
 
 
@@ -668,3 +747,148 @@ def build_coplanar_half(g: CoplanarSI, side_margin: float, top_margin: float, mo
         length_scale=g.length_scale,
         walls=("right", "top") if g.plane else ("right", "top", "bottom"),
     )
+
+
+# --- Broadside-coupled stripline ---------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class BroadsideSI:
+    """Resolved broadside pair in metres (see families.ResolvedStripline): rectangles (strips for zero thickness); the
+    lower trace of width w and thickness t, the upper one of ``w_upper`` and ``t_upper`` (None: w, t), beside it the fill
+    ``er_fill_upper`` (None: er_fill); ``h`` from the lower plane to the lower trace, ``h_mid`` between the traces,
+    ``h_top`` from the upper trace to the upper plane; slab lists from each trace outwards (``slabs_mid`` from the lower
+    trace up); None keeps the one slab of h / h_top. ``lower_net`` / ``upper_net``: the net of each trace (1 for the trace
+    on the signal layer). ``dx``: the upper trace's centre minus the lower one's (the lower centred at −dx/2)."""
+
+    w: float
+    t: float
+    h: float
+    h_mid: float
+    h_top: float
+    er_below: float
+    er_above: float
+    er_fill: float
+    slabs_mid: SlabsSI
+    slabs_below: SlabsSI | None = None
+    slabs_above: SlabsSI | None = None
+    lower_net: int = 1
+    upper_net: int = 2
+    w_top: None = None  # rectangles only
+    w_upper: float | None = None
+    t_upper: float | None = None
+    er_fill_upper: float | None = None
+    dx: float = 0.0
+
+    @property
+    def wu(self) -> float:
+        """The upper trace's width."""
+        return self.w if self.w_upper is None else self.w_upper
+
+    @property
+    def tu(self) -> float:
+        """The upper trace's thickness."""
+        return self.t if self.t_upper is None else self.t_upper
+
+    @property
+    def footprint(self) -> float:
+        """The farther trace edge from x = 0."""
+        return self.w / 2 if (self.dx == 0 and self.w_upper is None) else self.dx / 2 + max(self.w, self.wu) / 2
+
+    @property
+    def b(self) -> float:
+        """Plane spacing."""
+        if self.t_upper is None:
+            return self.h + 2 * self.t + self.h_mid + self.h_top
+        return self.h + self.t + self.h_mid + self.t_upper + self.h_top
+
+    @property
+    def y_upper(self) -> float:
+        """Bottom face of the upper trace."""
+        return self.h + self.t + self.h_mid
+
+
+def _broadside_slabs(g: BroadsideSI) -> list[tuple[float, float, float]]:
+    below = [(0.0, g.h, g.er_below)] if g.slabs_below is None else _stack_down(g.h, g.slabs_below)
+    above = [(g.y_upper + g.tu, g.b, g.er_above)] if g.slabs_above is None else _stack_up(g.y_upper + g.tu, g.slabs_above)
+    fill_upper = g.er_fill if g.er_fill_upper is None else g.er_fill_upper
+    return _merge_slabs([*below, (g.h, g.h + g.t, g.er_fill), *_stack_up(g.h + g.t, g.slabs_mid),
+                         (g.y_upper, g.y_upper + g.tu, fill_upper), *above])
+
+
+def _broadside_trace(t: float, x0: float, x1: float, y: float) -> Rect | Segment:
+    return Segment(x0, x1, y) if t == 0 else Rect(x0, y, x1, y + t)
+
+
+def _broadside_traces(g: BroadsideSI, half: bool) -> tuple[Conductor, Conductor]:
+    """The lower and the upper trace on their nets; ``half``: their parts at x ≥ 0 (dx = 0 only)."""
+    lo, hi = -g.dx / 2, g.dx / 2
+    cut = (lambda x: max(x, 0.0)) if half else (lambda x: x)
+    return (Conductor(_broadside_trace(g.t, cut(lo - g.w / 2), lo + g.w / 2, g.h), g.lower_net),
+            Conductor(_broadside_trace(g.tu, cut(hi - g.wu / 2), hi + g.wu / 2, g.y_upper), g.upper_net))
+
+
+def build_broadside(g: BroadsideSI, side_margin: float, side_wall: Literal["neumann", "dirichlet"]) -> Problem2D:
+    """The whole broadside section; ``side_margin`` from the traces' edges to a side wall (m)."""
+    if side_margin <= 0:
+        raise ValueError("side_margin must be > 0")
+    x = g.footprint + side_margin
+    wall = Neumann() if side_wall == "neumann" else Dirichlet(GROUND)
+    return Problem2D(
+        dielectrics=tuple(Dielectric(Rect(-x, y0, x, y1), er) for y0, y1, er in _broadside_slabs(g)),
+        conductors=_broadside_traces(g, half=False),
+        outer={"bottom": Dirichlet(GROUND), "top": Dirichlet(GROUND), "left": wall, "right": wall},
+        length_scale=g.b,
+    )
+
+
+def build_broadside_half(g: BroadsideSI, side_margin: float,
+                         side_wall: Literal["neumann", "dirichlet"] = "neumann") -> Problem2D:
+    """The half x ≥ 0 of `build_broadside` with a magnetic wall at x = 0: both traces' right halves, each on its net;
+    the section's Maxwell matrix is twice the half's. Both traces centred on x = 0 (dx = 0)."""
+    if side_margin <= 0:
+        raise ValueError("side_margin must be > 0")
+    if g.dx != 0:
+        raise ValueError("a broadside half needs both traces centred on x = 0 (dx = 0)")
+    x = g.footprint + side_margin
+    wall = Neumann() if side_wall == "neumann" else Dirichlet(GROUND)
+    return Problem2D(
+        dielectrics=tuple(Dielectric(Rect(0.0, y0, x, y1), er) for y0, y1, er in _broadside_slabs(g)),
+        conductors=_broadside_traces(g, half=True),
+        outer={"bottom": Dirichlet(GROUND), "top": Dirichlet(GROUND), "left": Neumann(), "right": wall},
+        length_scale=g.b,
+        walls=("right",),
+    )
+
+
+def y_mirror_symmetric(p: Problem2D, b: float, rel_tol: float = 1e-12, rotate: bool = False) -> bool:
+    """True if a two-trace problem between planes at y = 0 and y = b maps onto itself under y → b − y (``rotate``: under
+    (x, y) → (−x, b − y), the half turn about the section's centre) with its two signal nets exchanged: every dielectric
+    onto one of the same εr, each trace onto the other, the bottom and top (and the left and right) conditions alike.
+    Then the two traces are alike (C11 = C22, C0_11 = C0_22) and the two modes are the odd and the even one."""
+    tol = rel_tol * p.length_scale
+    sx = -1.0 if rotate else 1.0
+
+    def flip(shape: Rect | Segment) -> tuple:
+        xa, xb = (-shape.x1, -shape.x0) if rotate else (shape.x0, shape.x1)
+        if isinstance(shape, Rect):
+            return tuple(round(v / tol) for v in (xa, b - shape.y1, xb, b - shape.y0))
+        return tuple(round(v / tol) for v in (xa, b - shape.y, xb))
+
+    def same(shape: Rect | Segment) -> tuple:
+        if isinstance(shape, Rect):
+            return tuple(round(v / tol) for v in (shape.x0, shape.y0, shape.x1, shape.y1))
+        return tuple(round(v / tol) for v in (shape.x0, shape.y, shape.x1))
+
+    if any(not isinstance(d.shape, Rect) for d in p.dielectrics):
+        return False
+    signals = [c for c in p.conductors if c.net != GROUND]
+    if len(signals) != 2 or any(not isinstance(c.shape, (Rect, Segment)) for c in signals):
+        return False
+    a, c = signals
+    if flip(a.shape) != same(c.shape) or {a.net, c.net} != {1, 2}:
+        return False
+    diel = {(same(d.shape), d.er) for d in p.dielectrics}
+    if diel != {(flip(d.shape), d.er) for d in p.dielectrics}:
+        return False
+    sides = sx > 0 or type(p.outer.get("left")) is type(p.outer.get("right"))
+    return sides and type(p.outer.get("bottom")) is type(p.outer.get("top"))

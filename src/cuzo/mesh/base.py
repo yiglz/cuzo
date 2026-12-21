@@ -112,6 +112,9 @@ class Problem2D:
     outer: dict[Side, Dirichlet | Neumann]
     length_scale: float  # L_ref, m
     walls: tuple[Side, ...] = ("left", "right")  # artificial outer sides, bracketed for truncation
+    # Vertical construction lines x = c (m), bottom to top of the domain: the mesh conforms to them; they split no
+    # region, belong to no conductor and change no condition. A line must not cross a conductor.
+    cuts: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True)

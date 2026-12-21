@@ -172,7 +172,7 @@ def material_losses(stackup: dict, layers: tuple[Layer, ...], st: Structure, r: 
     k_of = {lid: k for k, lid in enumerate(raw)}
     out: dict[str, DielectricLoss] = {}
     warnings: list[str] = []
-    ids = [*r.ids_below, *r.ids_above, *([r.substrate_id] if r.substrate_id else []),
+    ids = [*r.ids_below, *r.ids_mid, *r.ids_above, *([r.substrate_id] if r.substrate_id else []),
            *([r.mask_id] if r.mask_id else [])]
     for lid in dict.fromkeys(ids):
         layer = by_id[lid]
@@ -182,21 +182,25 @@ def material_losses(stackup: dict, layers: tuple[Layer, ...], st: Structure, r: 
             warnings.append(f"lossy call: dielectric layer '{lid}' has no df; it is taken as lossless (tan δ = 0)")
         else:
             out[lid] = loss
-    signal = by_id[st.signal_layer]
-    fill_key = f"{signal.id}.fill"
-    if fill_key in r.fill_ids:
-        path = f"stackup.layers[{k_of[signal.id]}].fill"
-        loss = _loss(require_dict(raw[signal.id].get("fill"), path), path, fill_key, signal.fill.er)
-        if loss is None:
-            warnings.append(f"lossy call: the fill material of '{signal.id}' has no df; it is taken as lossless")
-        else:
-            out[fill_key] = loss
-    if len(r.fill_ids) == 2:  # the equal-εr default fill: its side matters only if the two sides' losses differ
-        a, b = (out.get(k) for k in r.fill_ids)
-        if (a is None) != (b is None) or (a is not None and not a.same_loss(b)):
-            raise InvalidInputError(f"stackup layer '{signal.id}'.fill",
-                                    "the dielectrics on both sides of the trace have the same εr but different loss; "
-                                    "give 'above', 'below' or a material for the fill")
+    # each trace layer with the layer(s) its fill is made of: the signal layer; a broadside pair's two trace layers
+    fills = (tuple(zip(r.trace_layer_ids, (r.fill_ids, r.fill_ids_upper))) if r.trace_layer_ids
+             else ((st.signal_layer, r.fill_ids),))
+    for lid, fill_ids in fills:
+        signal = by_id[lid]
+        fill_key = f"{signal.id}.fill"
+        if fill_key in fill_ids:
+            path = f"stackup.layers[{k_of[signal.id]}].fill"
+            loss = _loss(require_dict(raw[signal.id].get("fill"), path), path, fill_key, signal.fill.er)
+            if loss is None:
+                warnings.append(f"lossy call: the fill material of '{signal.id}' has no df; it is taken as lossless")
+            else:
+                out[fill_key] = loss
+        if len(fill_ids) == 2:  # the equal-εr default fill: its side matters only if the two sides' losses differ
+            a, b = (out.get(k) for k in fill_ids)
+            if (a is None) != (b is None) or (a is not None and not a.same_loss(b)):
+                raise InvalidInputError(f"stackup layer '{signal.id}'.fill",
+                                        "the dielectrics on both sides of the trace have the same εr but different "
+                                        "loss; give 'above', 'below' or a material for the fill")
     return out, warnings
 
 
@@ -205,6 +209,8 @@ def stack_pieces(r: ResolvedStripline) -> list[tuple[float, float, str | None]]:
     builder's coordinates (geometry/builder.py: `_slabs`, `_ms_slabs`, `_cp_slabs`). The last piece reaches up to
     +inf (air, or the upper plane's dielectric for stripline, which ends at b); cpw adds air below y = 0."""
     fill = r.fill_ids[0] if r.fill_ids else None
+    if r.family == "broadside_sl":  # below, the lower trace's layer, between the traces, the upper trace's layer, above
+        return _broadside_pieces(r)
     if r.g is not None:  # cpw / gcpw
         out = [] if r.family == "gcpw" else [(-math.inf, 0.0, None)]
         return [*out, (0.0, r.h, r.substrate_id), (r.h, r.h + r.t, fill), (r.h + r.t, math.inf, None)]
@@ -226,6 +232,31 @@ def stack_pieces(r: ResolvedStripline) -> list[tuple[float, float, str | None]]:
     if r.h_top is None:
         pieces.append((y, math.inf, None))
     return pieces
+
+
+def _broadside_pieces(r: ResolvedStripline) -> list[tuple[float, float, str | None]]:
+    """A broadside pair's pieces in the builder's coordinates (`builder._broadside_slabs`): the plane at y = 0, the
+    lower trace at y = h."""
+    def stack(y: float, slabs, ids) -> tuple[list, float]:
+        out = []
+        for (d, _), lid in zip(slabs, ids):
+            out.append((y, y + d, lid))
+            y += d
+        return out, y
+
+    t_lo, t_up = (r.t, r.t if r.t2 is None else r.t2) if r.signal_lower else (r.t if r.t2 is None else r.t2, r.t)
+    below = r.below if r.below is not None else ((r.h, r.er_below),)
+    pieces, y = [], r.h
+    for (d, _), lid in zip(below, r.ids_below):
+        pieces.append((y - d, y, lid))
+        y -= d
+    pieces.reverse()
+    pieces.append((r.h, r.h + t_lo, r.fill_ids[0] if r.fill_ids else None))
+    mid, y = stack(r.h + t_lo, r.mid, r.ids_mid)
+    pieces += mid
+    pieces.append((y, y + t_up, r.fill_ids_upper[0] if r.fill_ids_upper else None))
+    above, _ = stack(y + t_up, r.above if r.above is not None else ((r.h_top, r.er_above),), r.ids_above)
+    return pieces + above
 
 
 def _loss_class(losses: dict[str, DielectricLoss], key: str | None) -> tuple:
@@ -257,7 +288,10 @@ def loss_split_groups(r: ResolvedStripline, losses: dict[str, DielectricLoss], f
     """The builder's `split` groups for a lossy call: () when no run of neighbouring equal-εr
     pieces mixes loss classes (the regions are merged as in a lossless call), else one group per loss class, so that
     `builder._merge_named` keeps pieces of different classes apart and merges the rest as before. ``force`` (tests):
-    every piece apart. Coplanar lines have no split: a mixed run there raises UnsupportedStructureError."""
+    every piece apart. Coplanar lines have no split: a mixed run there raises UnsupportedStructureError. A broadside
+    pair has none either: `region_keys` refuses one of its merged slabs that mixes losses."""
+    if r.family == "broadside_sl":
+        return ()
     if r.g is not None:
         pieces = [("S", r.er_below, r.substrate_id), ("F", r.er_fill, r.fill_ids[0] if r.fill_ids else None)]
         if r.er_below == r.er_fill and _loss_class(losses, pieces[0][2]) != _loss_class(losses, pieces[1][2]):
@@ -314,6 +348,53 @@ def region_keys(regions: list[tuple[float, float] | None], pieces_si: list[tuple
     return out
 
 
+def trace_edges(r: ResolvedStripline) -> list[tuple[float, float, float, float, float]]:
+    """Every trace as (x of its bottom-left corner, bottom width, top width, bottom face y, thickness), µm, in the
+    lossless builder's coordinates and the matrices' conductor order: one line centred on x = 0; a pair's gap centred
+    on x = 0, each further trace its gap beyond the previous one; a broadside pair's trace on the signal layer first,
+    the lower one's centre at −dx/2 and the upper one's at +dx/2 (y = 0 on the lower plane's facing face)."""
+    top = r.w if r.w_top is None else r.w_top
+    if r.family == "broadside_sl":
+        w2 = r.w if r.w2 is None else r.w2
+        t2 = r.t if r.t2 is None else r.t2
+        (wl, tl), (wu, tu) = ((r.w, r.t), (w2, t2)) if r.signal_lower else ((w2, t2), (r.w, r.t))
+        lo = (-r.dx / 2 - wl / 2, wl, wl, r.h, tl)
+        hi = (r.dx / 2 - wu / 2, wu, wu, r.h + tl + r.h_mid, tu)
+        return [lo, hi] if r.signal_lower else [hi, lo]
+    if r.s is None:
+        return [(-r.w / 2, r.w, top, r.h, r.t)]
+    w2 = r.w if r.w2 is None else r.w2
+    top2 = top if r.w2 is None else (w2 if r.w_top2 is None else r.w_top2)
+    out = [(-r.s / 2 - r.w, r.w, top, r.h, r.t), (r.s / 2, w2, top2, r.h, r.t)]
+    x = r.s / 2 + w2
+    for gap, w, wt in r.more:
+        out.append((x + gap, w, wt, r.h, r.t))
+        x += gap + w
+    return out
+
+
+def general_line(r: ResolvedStripline) -> bool:
+    """A line without the mirror symmetry of one line or a symmetric pair: a broadside pair, a pair of two widths, or
+    three or four traces (its conductor section is solved whole)."""
+    return r.family == "broadside_sl" or (r.w2 is not None and r.w2 != r.w) or bool(r.more)
+
+
+def conductor_span(r: ResolvedStripline) -> tuple[float, float]:
+    """The conductors' outermost bottom edges (µm), the coplanar grounds' outer edges included."""
+    tr = trace_edges(r)
+    x0, x1 = min(x for x, *_ in tr), max(x + w for x, w, *_ in tr)
+    if r.family == "gcpw" and r.w_gnd is not None:
+        x0, x1 = x0 - r.g - r.w_gnd, x1 + r.g + r.w_gnd
+    return x0, x1
+
+
+def plane_distance(r: ResolvedStripline) -> float:
+    """b, the distance between the two planes' facing surfaces (µm), of a line with two planes."""
+    if r.family == "broadside_sl":
+        return r.h + r.t + r.h_mid + (r.t if r.t2 is None else r.t2) + r.h_top
+    return r.h + r.t + r.h_top
+
+
 def return_planes(st: Structure, r: ResolvedStripline, layers: tuple[Layer, ...]) -> list[dict]:
     """Each reference plane's width and thickness (µm): the width as given in
     `structure.return_planes`, or the default rule W = w_span + 2·k·d (k = 40, d = h with one plane; k = 2, d = b with
@@ -325,11 +406,15 @@ def return_planes(st: Structure, r: ResolvedStripline, layers: tuple[Layer, ...]
             raise InvalidInputError(f"structure.return_planes.{lid}",
                                     "must name a reference plane of this line"
                                     + (f" ({', '.join(r.plane_ids)})" if r.plane_ids else " (it has none)"))
-    span = r.w if r.s is None else 2 * r.w + r.s  # the conductors' span at their bottom faces
-    if r.family == "gcpw" and r.w_gnd is not None:  # the coplanar grounds' outer edges
-        span += 2 * r.g + 2 * r.w_gnd
+    if general_line(r):  # the conductors' span at their bottom faces (the coplanar grounds' outer edges included)
+        x0, x1 = conductor_span(r)
+        span = x1 - x0
+    else:  # one line or a symmetric pair, as written since 1.2
+        span = r.w if r.s is None else 2 * r.w + r.s
+        if r.family == "gcpw" and r.w_gnd is not None:
+            span += 2 * r.g + 2 * r.w_gnd
     two = len(r.plane_ids) == 2
-    d = r.h + r.t + r.h_top if two else r.h
+    d = plane_distance(r) if two else r.h
     default = span + 2 * (K_TWO_PLANES if two else K_ONE_PLANE) * d
     by_id = {layer.id: layer for layer in layers}
     out = []

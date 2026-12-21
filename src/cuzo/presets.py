@@ -90,6 +90,18 @@ CPW_TIME_S = {"product": 4.0}
 CLASS_TIME_S = {"coated_ms": {"product": 8.0}, "layered_ms": {"product": 12.0}}  # coated 8 s;
 # layered 12 s: the ladder's next step after 8 s, which fails the rule in fresh processes; 12 s is confirmed in fresh
 # processes.
+# Product time budget of a broadside pair, a pair of two different traces and three or four traces, per family: the
+# time each family's warm 95th percentile is held to, set from untimed pilot runs at generous budgets on the ladder
+# 2, 3, 4, 6, 8, 12, 16 s, doubled past 16 s; in a timed run on an idle machine every section of these families
+# converged within it. Where the input's own default is larger (several slabs on a side), that one applies, so no
+# default is lower than a single line's of the same cross-section.
+GENERAL_TIME_S = {"product": {
+    ("broadside", "broadside_sl"): 2.0,
+    ("pair", "sym_sl"): 16.0, ("pair", "offset_sl"): 2.0, ("pair", "surface_ms"): 4.0, ("pair", "coated_ms"): 64.0,
+    ("pair", "embedded_ms"): 4.0, ("pair", "cpw"): 12.0, ("pair", "gcpw"): 3.0,
+    ("lines", "sym_sl"): 16.0, ("lines", "offset_sl"): 6.0, ("lines", "surface_ms"): 8.0, ("lines", "coated_ms"): 64.0,
+    ("lines", "embedded_ms"): 12.0, ("lines", "cpw"): 32.0, ("lines", "gcpw"): 16.0,
+}}
 
 
 # Default tolerance-band budget, s (`settings.budget.band_time_s`): above the largest measured whole tolerance
@@ -109,14 +121,16 @@ def with_band_default(resolved: dict) -> dict:
 
 
 def resolve_settings(settings: Any, phase8: bool = False, cpw: bool = False,
-                     budget_class: str | None = None) -> tuple[dict, list[str]]:
+                     budget_class: str | None = None, general: tuple[str, str] | None = None) -> tuple[dict, list[str]]:
     """Validate ``settings`` and fill defaults; return (resolved settings, warnings). ``phase8``: the input is of a
     coated, embedded or multilayer family (`api.phase8_family`), whose default product time budget is `PHASE8_TIME_S`;
     ``cpw``: the input resolves to family cpw, default `CPW_TIME_S`; ``budget_class`` (`api.budget_class`): a class in
-    `CLASS_TIME_S` takes its value there for such an input (a substrate split into slabs of one εr is not one). A
-    caller's ``budget.time_s`` overrides any of these, as any default."""
+    `CLASS_TIME_S` takes its value there for such an input (a substrate split into slabs of one εr is not one);
+    ``general`` (`api.general_kind`): (kind, family) of a broadside pair, a pair of two different traces or three or
+    four traces, whose default is the larger of `GENERAL_TIME_S` and the above. A caller's ``budget.time_s``
+    overrides any of these, as any default."""
     s = {} if settings is None else require_dict(settings, "settings")
-    check_keys(s, "settings", set(), {"preset", "budget", "mutual_refine", "width_check", "roughness_check"})
+    check_keys(s, "settings", set(), {"preset", "budget", "mutual_refine", "width_check", "roughness_check", "one_mesh"})
     preset = one_of(s.get("preset", DEFAULT_PRESET), "settings.preset", PRESETS)
     budget = dict(PRESET_VALUES[preset].budget)
     if phase8 and preset in PHASE8_TIME_S:
@@ -125,6 +139,8 @@ def resolve_settings(settings: Any, phase8: bool = False, cpw: bool = False,
         budget["time_s"] = CPW_TIME_S[preset]
     if phase8 and budget_class in CLASS_TIME_S and preset in CLASS_TIME_S[budget_class]:
         budget["time_s"] = CLASS_TIME_S[budget_class][preset]
+    if general is not None and general in GENERAL_TIME_S.get(preset, {}):
+        budget["time_s"] = max(budget["time_s"], GENERAL_TIME_S[preset][general])
     if "budget" in s:
         b = require_dict(s["budget"], "settings.budget")
         check_keys(b, "settings.budget", set(), set(_BUDGET_KEYS))
@@ -154,6 +170,11 @@ def resolve_settings(settings: Any, phase8: bool = False, cpw: bool = False,
         if not isinstance(s["width_check"], bool):
             raise InvalidInputError("settings.width_check", "must be true or false")
         out["width_check"] = s["width_check"]
+    if "one_mesh" in s:  # one conductor mesh across the frequencies on request, for a lossy call with conductor loss
+        # only; absent from the resolved settings otherwise
+        if not isinstance(s["one_mesh"], bool):
+            raise InvalidInputError("settings.one_mesh", "must be true or false")
+        out["one_mesh"] = s["one_mesh"]
     if "roughness_check" in s:  # the rough path's interpolation check on request, for a lossy call with roughness
         # only; absent from the resolved settings otherwise
         if not isinstance(s["roughness_check"], bool):

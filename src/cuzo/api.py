@@ -20,11 +20,13 @@ from cuzo.adapt.domain import adapt_growing
 from cuzo.adapt.loop import AdaptResult, AdaptSettings, adapt, apply_bracket
 from cuzo.adapt.truncation import dirichlet_wall_capacitances
 from cuzo.errors import UnsupportedStructureError
+from cuzo.extract.general import general_line
 from cuzo.extract.lines import single_line
 from cuzo.extract.modal import mutual_estimate, odd_mode, symmetric_pair
-from cuzo.geometry.builder import (CoplanarSI, MaskSI, MicrostripSI, StriplineSI, build_coplanar,
-                                       build_coplanar_half, build_microstrip, build_microstrip_half, build_stripline,
-                                       build_stripline_half, build_stripline_half_line, mirror_symmetric)
+from cuzo.geometry.builder import (BroadsideSI, CoplanarSI, MaskSI, MicrostripSI, StriplineSI, build_broadside,
+                                       build_broadside_half, build_coplanar, build_coplanar_half, build_microstrip,
+                                       build_microstrip_half, build_stripline, build_stripline_half,
+                                       build_stripline_half_line, mirror_symmetric, y_mirror_symmetric)
 from cuzo.geometry.families import resolve
 from cuzo.geometry.stackup import validate_stackup
 from cuzo.geometry.structure import validate_structure
@@ -47,23 +49,37 @@ def resolved_si(r, split: tuple = ()) -> StriplineSI | MicrostripSI | CoplanarSI
     s_si = None if r.s is None else r.s * _UM
     w_top_si = None if r.w_top == r.w else r.w_top * _UM  # a trapezoid; None: the rectangle
     slabs = lambda v: None if v is None else tuple((d * _UM, er) for d, er in v)  # noqa: E731
+    w2_si = None if r.w2 is None else r.w2 * _UM  # a pair of two widths: the second trace
+    w_top2_si = None if r.w2 is None or r.w_top2 == r.w2 else r.w_top2 * _UM
+    more = tuple((gap * _UM, w * _UM, None if wt == w else wt * _UM) for gap, w, wt in r.more)  # three or four traces
+    if r.family == "broadside_sl":  # the trace on the signal layer is net 1; the builder takes them lower, upper
+        first, other = (r.w, r.t), (r.w if r.w2 is None else r.w2, r.t if r.t2 is None else r.t2)
+        (wl, tl), (wu, tu) = (first, other) if r.signal_lower else (other, first)
+        return BroadsideSI(w=wl * _UM, t=tl * _UM, h=r.h * _UM, h_mid=r.h_mid * _UM, h_top=r.h_top * _UM,
+                           er_below=r.er_below, er_above=r.er_above, er_fill=r.er_fill, slabs_mid=slabs(r.mid),
+                           slabs_below=slabs(r.below), slabs_above=slabs(r.above),
+                           lower_net=1 if r.signal_lower else 2, upper_net=2 if r.signal_lower else 1,
+                           w_upper=None if wu == wl else wu * _UM, t_upper=None if tu == tl else tu * _UM,
+                           er_fill_upper=r.er_fill_upper, dx=r.dx * _UM)
     if r.family in ("sym_sl", "offset_sl"):
         return StriplineSI(w=r.w * _UM, t=r.t * _UM, h=r.h * _UM, h_top=r.h_top * _UM,
                            er_below=r.er_below, er_above=r.er_above, er_fill=r.er_fill, s=s_si, w_top=w_top_si,
-                           slabs_below=slabs(r.below), slabs_above=slabs(r.above), split=split)
+                           slabs_below=slabs(r.below), slabs_above=slabs(r.above), split=split, w2=w2_si,
+                           w_top2=w_top2_si, more=more)
     if r.family in ("cpw", "gcpw"):  # coplanar grounds
         return CoplanarSI(w=r.w * _UM, t=r.t * _UM, h=r.h * _UM, er_sub=r.er_below, er_fill=r.er_fill, g=r.g * _UM,
                           plane=r.family == "gcpw", s=s_si, w_gnd=None if r.w_gnd is None else r.w_gnd * _UM,
-                          w_top=w_top_si)
+                          w_top=w_top_si, w2=w2_si, w_top2=w_top2_si, more=more)
     if r.family in ("surface_ms", "coated_ms", "embedded_ms"):
         mask = None if r.mask is None else MaskSI(r.mask.on_substrate * _UM, r.mask.on_trace * _UM,
                                                   r.mask.on_side * _UM, r.mask.between_traces * _UM, r.mask.er)
         return MicrostripSI(w=r.w * _UM, t=r.t * _UM, h=r.h * _UM, er_sub=r.er_below, er_fill=r.er_fill, s=s_si,
-                            w_top=w_top_si, slabs_below=slabs(r.below), cover=slabs(r.above), mask=mask, split=split)
+                            w_top=w_top_si, slabs_below=slabs(r.below), cover=slabs(r.above), mask=mask, split=split,
+                            w2=w2_si, w_top2=w_top2_si, more=more)
     raise UnsupportedStructureError(f"analysis of '{r.family}' is not supported yet")
 
 
-def stripline_meshing(g: StriplineSI, p) -> tuple[float, MeshSettings, MeshSettings]:
+def stripline_meshing(g: StriplineSI | BroadsideSI, p) -> tuple[float, MeshSettings, MeshSettings]:
     """(side margin, initial mesh settings of the full domain, of the symmetry halves) for stripline at preset p.
 
     The full domain and the halves use the same settings: the local-feature-size bound of the mesher covers
@@ -187,7 +203,8 @@ def _converged_by_output(est: dict[str, float], kinds: tuple[str, ...], parts: l
 @dataclass(frozen=True)
 class Solved:
     """``analyze()``'s result with what synthesis reuses: the SI geometry and the solved
-    parts, labelled "line" (single-line half), "odd" / "even" (pair halves) or "full" (no symmetry half)."""
+    parts, labelled "line" (single-line half), "odd" / "even" (pair halves), "broadside" (the half holding both traces of
+    a broadside pair) or "full" (no symmetry half)."""
 
     result: dict
     geometry: StriplineSI | MicrostripSI
@@ -260,6 +277,19 @@ def budget_class(r) -> str:
     return "core-6"
 
 
+def general_kind(r) -> tuple[str, str] | None:
+    """(kind, family) of a resolved input for its default product time budget (`presets.GENERAL_TIME_S`):
+    "broadside" for a broadside pair, "lines" for three or four traces, "pair" for a pair of two different traces;
+    None for a single line and a pair of alike edge-coupled traces, whose budgets are unchanged."""
+    if r.family == "broadside_sl":
+        return "broadside", r.family
+    if r.more:
+        return "lines", r.family
+    if r.w2 is not None:
+        return "pair", r.family
+    return None
+
+
 def _x_max(shape) -> float:
     return max(x for x, _ in shape.points) if hasattr(shape, "points") else shape.x1
 
@@ -271,7 +301,9 @@ def _coplanar_resolved(r, kinds, parts) -> dict:
         return {}
     out = {"g": r.g, "w_gnd": r.w_gnd}
     if r.w_gnd is None:
-        inner = (r.w / 2 if r.s is None else r.s / 2 + r.w) + r.g  # µm, the gap-facing ground edge
+        # µm, the right ground's gap-facing edge: beyond the right trace (the last of three or four)
+        right = r.w / 2 if r.s is None else r.s / 2 + (r.w if r.w2 is None else r.w2) + sum(gp + w for gp, w, _ in r.more)
+        inner = right + r.g
         widths = {}
         for kind, (_, pt) in zip(kinds, parts):
             x_wall = max(_x_max(c.shape) for c in pt.problem.conductors if c.net == GROUND)
@@ -282,9 +314,13 @@ def _coplanar_resolved(r, kinds, parts) -> dict:
 
 def analyze(stackup: dict, structure: dict, settings: dict | None = None, *, laminates: dict | None = None,
             _keep: list | None = None, _odd_only: bool = False, _tol_scale: float = 1.0, _sink: list | None = None,
-            _split: tuple = (), _hash_stackup: dict | None = None) -> dict:
-    """Analyse a single-ended line or an edge-coupled pair of any supported family (symmetric or offset stripline;
-    surface, coated or embedded microstrip; cpw; gcpw; several dielectric slabs per side), adaptive P2.
+            _split: tuple = (), _hash_stackup: dict | None = None, _whole: bool = False) -> dict:
+    """Analyse a single-ended line, an edge-coupled pair, or three or four traces side by side, of any supported family
+    (symmetric or offset stripline; surface, coated or embedded microstrip; cpw; gcpw; several dielectric slabs per
+    side), or a broadside-coupled stripline pair, adaptive P2. A pair whose two traces are alike (the section maps onto
+    itself with the traces exchanged) has the odd and the even mode. A pair of two different traces and three or four
+    traces are a general line (`extract.general`): its Maxwell matrices, modes, characteristic-impedance matrix and
+    modal skew, with an estimate for each, and for a pair Zdiff and Zcm from the matrices.
 
     Raises InvalidInputError, UnsupportedStructureError, MeshError or SolverError.
     A budget that runs out is not an error: the result has
@@ -295,7 +331,7 @@ def analyze(stackup: dict, structure: dict, settings: dict | None = None, *, lam
     ``_split`` (internal, the lossy call's split analysis): builder `split` groups that keep
     equal-εr slabs apart; () for every other call. ``_hash_stackup`` (internal, the lossy call with a laminate-library
     material): the stackup as given with the constructions it uses, hashed instead of the resolved one; None for every
-    other call.
+    other call. ``_whole`` (internal): the whole section is solved even when a symmetry half applies.
 
     A structure with ``solve.frequencies_hz`` is a lossy call: it returns ``result-v1``
     (`cuzo.lossy`); without it the call is the v0 call, unchanged.
@@ -314,9 +350,10 @@ def analyze(stackup: dict, structure: dict, settings: dict | None = None, *, lam
     # a laminate-library material only in a lossy call; nothing changes without one
     refuse_reference(stackup, BAND_REFUSAL if st.tolerances is not None else LOSSLESS_REFUSAL, laminates)
     r = resolve(validate_stackup(stackup), st)
-    if phase8_family(r) or r.family == "cpw":  # per-family default product time budget
+    general = general_kind(r)
+    if phase8_family(r) or r.family == "cpw" or general is not None:  # per-family default product time budget
         resolved_settings, warnings = resolve_settings(settings, phase8=phase8_family(r), cpw=r.family == "cpw",
-                                                       budget_class=budget_class(r))
+                                                       budget_class=budget_class(r), general=general)
     if st.tolerances is not None:  # the default band budget; a request without tolerances is unchanged
         resolved_settings = with_band_default(resolved_settings)
     digest = input_hash(stackup if _hash_stackup is None else _hash_stackup, structure, resolved_settings)
@@ -333,7 +370,23 @@ def analyze(stackup: dict, structure: dict, settings: dict | None = None, *, lam
         from cuzo.synth.tolerance import resolve_tolerances, split_groups
         resolve_tolerances(st.tolerances, r)
         split = split_groups(r, st.tolerances)  # () unless an εr key targets one slab of a merged region
-    if r.family in ("sym_sl", "offset_sl"):  # closed: planes at y = 0 and y = b, bracketed side walls
+    pair = r.s is not None or r.family == "broadside_sl"
+    alike = r.w2 is None and not r.more  # a pair of alike traces (a broadside pair: checked on its section below)
+    if r.family == "broadside_sl":  # closed: planes at y = 0 and y = b, bracketed side walls
+        g = resolved_si(r)
+        margin, initial, _ = stripline_meshing(g, p)
+
+        def closed(problem: Problem2D, s: AdaptSettings, init: MeshSettings = initial, mc: MeshCache | None = None) -> _Part:
+            return _finish(adapt(problem, init, s, bracket=lambda m: dirichlet_wall_capacitances(m, problem, p.order),
+                                 mesh_cache=mc), problem, p.order, margin)
+
+        full_problem = build_broadside(g, margin, "neumann")
+        # alike: the half turn about the section's centre exchanges the traces (with no offset, the mirror about the
+        # mid-plane), checked on the built section
+        alike = y_mirror_symmetric(full_problem, g.b, rotate=True)
+        run_full = lambda s: closed(full_problem, s)  # noqa: E731
+        run_half = lambda mode, s: closed(build_broadside_half(g, margin), s)  # noqa: E731
+    elif r.family in ("sym_sl", "offset_sl"):  # closed: planes at y = 0 and y = b, bracketed side walls
         g = resolved_si(r, split)
         margin, initial, initial_half = stripline_meshing(g, p)
 
@@ -373,10 +426,14 @@ def analyze(stackup: dict, structure: dict, settings: dict | None = None, *, lam
         raise UnsupportedStructureError(f"analysis of '{r.family}' is not supported yet")
     # Symmetry halves: only when the full cross-section is checked
     # to be mirror-symmetric about x = 0, never assumed; otherwise, or with preset.symmetry off, the full domain.
-    if not (p.symmetry and mirror_symmetric(full_problem)):
+    if _whole or not (p.symmetry and mirror_symmetric(full_problem)):
         part = run_full(settings_adapt)
         c, c0, est, parts = part.c, part.c0, part.est, [("", part)]
         kinds = ("full",)
+    elif r.family == "broadside_sl":  # magnetic wall at x = 0 with both traces on it: C_full = 2 C_half, odd and even
+        part = run_half("broadside", settings_adapt)  # modes from its 2 × 2 matrices; relative estimates unchanged
+        c, c0, est, parts = 2 * part.c, 2 * part.c0, part.est, [("", part)]
+        kinds = ("broadside",)
     elif r.s is None:  # single line: magnetic wall at x = 0, C_full = 2 C_half; relative estimates unchanged
         part = run_half("even", settings_adapt)
         c, c0, est, parts = 2 * part.c, 2 * part.c0, part.est, [("", part)]
@@ -388,7 +445,7 @@ def analyze(stackup: dict, structure: dict, settings: dict | None = None, *, lam
     quality_warnings = [f"{label}{w}" for label, pt in parts for w in pt.warnings]
     levels = sum(pt.levels for _, pt in parts)
     nodes = sum(pt.nodes for _, pt in parts)
-    if r.s is None:
+    if not pair:
         outputs = {
             **single_line(float(c[0, 0]), float(c0[0, 0])),
             "z_odd": None, "z_even": None, "z_diff": None, "z_comm": None,
@@ -399,21 +456,34 @@ def analyze(stackup: dict, structure: dict, settings: dict | None = None, *, lam
         }
     elif len(kinds) == 1 and kinds[0] == "odd":  # odd half alone (``solve(odd_only=True)``): its outputs only
         outputs = odd_mode(float(c[0, 0]), float(c0[0, 0]))
+    elif not alike:  # a general line: two different traces, or three or four traces
+        outputs = {k: None for k in ("z0", "eps_eff", "c_pul", "c0_pul", "l_pul", "delay_ps_per_mm", "delay_s_per_m",
+                                     "z_odd", "z_even", "eps_eff_odd", "eps_eff_even", "delay_odd_s_per_m",
+                                     "delay_even_s_per_m", "delay_odd_ps_per_mm", "delay_even_ps_per_mm")}
+        general, general_est = general_line(c, c0, parts[0][1].rel)
+        outputs.update(general)
+        est = general_est["by_output"]
     else:  # symmetric pair; single-line fields stay null
         outputs = {
             "z0": None, "eps_eff": None, "c_pul": None, "c0_pul": None, "l_pul": None,
             "delay_ps_per_mm": None, "delay_s_per_m": None,
             **symmetric_pair(c, c0),
         }
-    logger.debug("analyze: %s%s, %d levels, %d nodes, est %.2e, %.3f s", r.family, " pair" if r.s else "",
+    logger.debug("analyze: %s%s, %d levels, %d nodes, est %.2e, %.3f s", r.family, " pair" if pair else "",
                  levels, nodes, max(est.values()), time.perf_counter() - t0)
     result = {
         "schema": "result-v0",
         "input_hash": digest,
         "family": r.family,
-        "coupled": r.s is not None,
+        "coupled": pair,
         "geometry_resolved": {"w": r.w, "w_top": r.w_top, "t": r.t, "h": r.h, "h_top": r.h_top, "s": r.s,
-                              **_coplanar_resolved(r, kinds, parts)},
+                              **_coplanar_resolved(r, kinds, parts),
+                              **({"h_mid": r.h_mid} if r.family == "broadside_sl" else {}),
+                              **({"w2": r.w2} if r.w2 is not None and not r.more else {}),
+                              **({"widths": [r.w, r.w2, *(w for _, w, _ in r.more)],
+                                  "gaps": [r.s, *(gp for gp, _, _ in r.more)]} if r.more else {}),
+                              **({"t2": r.t2} if r.t2 is not None else {}),
+                              **({"dx": r.dx} if r.dx else {})},
         "outputs": outputs,
         "synthesis": None,
         "quality": {
@@ -421,7 +491,8 @@ def analyze(stackup: dict, structure: dict, settings: dict | None = None, *, lam
             "est_error": max(est.values()),
             "est_error_by_output": est,
             "converged_by_output": _converged_by_output(est, kinds, [pt for _, pt in parts]),
-            "est_error_mutual": _mutual(c, c0, kinds, [pt for _, pt in parts]) if r.s is not None else None,
+            "est_error_mutual": _mutual(c, c0, kinds, [pt for _, pt in parts]) if pair and alike else None,
+            **({} if alike else {"est_error_matrices": general_est["matrices"], "est_error_skew": general_est["skew"]}),
             "iterations": levels,
             "mesh_size": nodes,
             "warnings": [*quality_warnings, *r.warnings, *warnings],
@@ -429,7 +500,7 @@ def analyze(stackup: dict, structure: dict, settings: dict | None = None, *, lam
         "solver_version": __version__,
         "settings": resolved_settings,
     }
-    geometry = g if r.family in ("sym_sl", "offset_sl") else gm
+    geometry = g if r.family in ("sym_sl", "offset_sl", "broadside_sl") else gm
     solved = Solved(result, geometry, tuple(zip(kinds, (pt for _, pt in parts))))
     if st.tolerances is not None and kinds != ("odd",):  # tolerance band of the analysed geometry
         from cuzo.synth.tolerance import tolerance_band
@@ -443,7 +514,7 @@ def analyze(stackup: dict, structure: dict, settings: dict | None = None, *, lam
         _keep.append(solved)
     if _sink is not None:
         _sink.append(solved)
-    if resolved_settings.get("mutual_refine") and _keep is None and _tol_scale == 1.0 and kinds != ("odd",)             and r.s is not None:
+    if resolved_settings.get("mutual_refine") and _keep is None and _tol_scale == 1.0 and kinds != ("odd",)             and pair and alike:
         return _refine_mutual(stackup, structure, settings, result, t0, _sink, _split)
     return result
 
@@ -463,7 +534,7 @@ def _mutual(c, c0, kinds: tuple[str, ...], parts: list[_Part]) -> dict | None:
     """`quality.est_error_mutual` of a pair solved in both modes, else None."""
     if kinds == ("odd", "even") and all(pt.rel is not None for pt in parts):
         return mutual_estimate(c, c0, parts[0].rel["line"], parts[1].rel["line"])
-    if kinds == ("full",) and parts[0].rel is not None and {"odd", "even"} <= set(parts[0].rel):
+    if kinds in (("full",), ("broadside",)) and parts[0].rel is not None and {"odd", "even"} <= set(parts[0].rel):
         return mutual_estimate(c, c0, parts[0].rel["odd"], parts[0].rel["even"])
     return None
 

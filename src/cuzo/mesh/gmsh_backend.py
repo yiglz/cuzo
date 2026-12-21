@@ -67,7 +67,7 @@ class MeshCache:
     def key(problem: Problem2D, settings: MeshSettings, max_nodes: int | None, limit_name: str, retry: bool,
             slot_form: str = "numba"):
         k = (problem.dielectrics, problem.conductors, problem.length_scale, tuple(sorted(problem.outer)), problem.walls,
-             settings, max_nodes, limit_name, retry, slot_form)
+             settings, max_nodes, limit_name, retry, slot_form, getattr(problem, "cuts", ()))
         try:
             hash(k)
         except TypeError:  # an unhashable input: not cached (meshed as before)
@@ -295,6 +295,15 @@ def _on_shape(x: float, y: float, shape, s: float, tol: float) -> bool:
     return x0 - tol <= x <= x1 + tol and abs(y - yy) < tol
 
 
+def _crosses(shape: Rect | Disk | Polygon | Segment, x: float) -> bool:
+    """Whether the vertical line at x passes through the shape's interior or touches it."""
+    if isinstance(shape, (Rect, Segment)):
+        return shape.x0 <= x <= shape.x1
+    if isinstance(shape, Polygon):
+        return min(px for px, _ in shape.points) <= x <= max(px for px, _ in shape.points)
+    return abs(x - shape.cx) <= shape.r
+
+
 def _build(gmsh: ModuleType, p: Problem2D) -> _Geometry:
     s = 1.0 / p.length_scale
     gmsh.option.setNumber("General.Terminal", 0)
@@ -330,14 +339,24 @@ def _build(gmsh: ModuleType, p: Problem2D) -> _Geometry:
         else:
             tools.append((2, _add_surface(occ, c.shape, s)))
             tool_is_hole.append(True)
-    nd = len(d_tags)
+    if p.cuts:  # construction lines (Problem2D.cuts), fragmented with the rest after the conductors
+        rects = [p.dielectrics[k].shape for k in base]
+        if not all(isinstance(r, Rect) for r in rects):
+            raise MeshError("build", "construction lines need a domain tiled by rectangles")
+        y0, y1 = _q(min(r.y0 for r in rects) * s), _q(max(r.y1 for r in rects) * s)
+        for x in p.cuts:
+            if any(_crosses(c.shape, x) for c in p.conductors):
+                raise MeshError("build", f"a construction line at x = {x / 1e-6:.4g} µm crosses a conductor")
+            xc = _q(x * s)
+            tools.append((1, occ.addLine(occ.addPoint(xc, y0, 0.0), occ.addPoint(xc, y1, 0.0))))
+    nd, nc = len(d_tags), len(p.conductors)
     if nd + len(tools) > 1:
         _, pieces = occ.fragment([(2, t) for t in d_tags], tools)
     else:  # a single shape: nothing to fragment
         pieces = [[(2, d_tags[0])]]
-    holes = {tag for k, m in enumerate(pieces[nd:]) if tool_is_hole[k] for dim, tag in m if dim == 2}
+    holes = {tag for k, m in enumerate(pieces[nd:nd + nc]) if tool_is_hole[k] for dim, tag in m if dim == 2}
     strip_curves: list[tuple[int, int]] = []  # (curve, net)
-    for k, m in enumerate(pieces[nd:]):
+    for k, m in enumerate(pieces[nd:nd + nc]):
         if not tool_is_hole[k]:
             strip_curves += [(tag, p.conductors[k].net) for dim, tag in m if dim == 1]
     by_input = [[tag for dim, tag in pieces[i] if dim == 2 and tag not in holes] for i in range(nd)]

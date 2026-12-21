@@ -11,9 +11,9 @@ from cuzo.errors import InvalidInputError
 from cuzo.geometry._fields import check_keys, join, non_empty_str, number, one_of, positive, require_dict
 
 SCHEMA = "structure-v0"
-FAMILIES = ("surface_ms", "coated_ms", "embedded_ms", "sym_sl", "offset_sl", "cpw", "gcpw")
+FAMILIES = ("surface_ms", "coated_ms", "embedded_ms", "sym_sl", "offset_sl", "cpw", "gcpw", "broadside_sl")
 _OPTIONAL = {"family", "coupled", "w_top", "etch", "s", "g", "w_gnd", "reference_above", "reference_below", "solve",
-             "tolerances", "return_planes"}
+             "tolerances", "return_planes", "broadside_layer", "w2", "broadside_offset", "widths", "gaps"}
 # Lossy mode: the most frequency points one call accepts.
 MAX_FREQUENCIES = 1000
 TOLERANCE_KEYS = ("w", "t", "h", "h_top", "s", "er", "er_below", "er_above",  # the base parameters
@@ -48,6 +48,16 @@ class Structure:
     # return planes' widths ({plane layer id: width µm or None}); both None for a lossless call.
     frequencies_hz: tuple[float, ...] | None = None
     return_planes: dict[str, float | None] | None = None
+    # A broadside-coupled pair: the layer id of its second trace (the first is on ``signal_layer``); None otherwise.
+    broadside_layer: str | None = None
+    # A pair of two widths: the second trace's bottom width (µm; the trace at larger x of an edge-coupled pair, the trace
+    # on ``broadside_layer`` of a broadside pair); None: both traces of width ``w``.
+    w2: float | None = None
+    # A broadside pair: the horizontal distance between the two traces' centres (µm, ≥ 0).
+    broadside_offset: float = 0.0
+    # Three or four traces side by side: the traces after the second, each as (gap to its left neighbour, bottom width)
+    # in µm, left to right; the first two are ``w``, ``s``, ``w2``. () for one trace or a pair.
+    more: tuple[tuple[float, float], ...] = ()
 
 
 def _pair(v: Any, path: str) -> tuple[float, float]:
@@ -139,10 +149,40 @@ def _optional_positive(d: dict, key: str) -> float | None:
     return None if v is None else positive(v, join("structure", key))
 
 
+# Lines side by side: the most traces one call takes.
+MAX_TRACES = 4
+
+
+def _lines(d: dict) -> tuple[float, float, float, tuple[tuple[float, float], ...]] | None:
+    """`widths` and `gaps` of three or four traces side by side: (w, s, w2, more), or None when not given."""
+    if "widths" not in d and "gaps" not in d:
+        return None
+    for key in ("widths", "gaps"):
+        if key not in d:
+            raise InvalidInputError(f"structure.{key}", "give widths and gaps together")
+    for key in ("w", "s", "w2", "w_top", "broadside_layer"):
+        if d.get(key) is not None:
+            raise InvalidInputError(f"structure.{key}", "not allowed with widths and gaps (a trapezoid by etch)")
+    if d.get("coupled") is not True:
+        raise InvalidInputError("structure.coupled", "traces side by side are coupled: give true")
+    widths, gaps = d["widths"], d["gaps"]
+    if not isinstance(widths, list) or not 3 <= len(widths) <= MAX_TRACES:
+        raise InvalidInputError("structure.widths", f"must be a list of 3 to {MAX_TRACES} widths (a pair: w, s, w2)")
+    if not isinstance(gaps, list) or len(gaps) != len(widths) - 1:
+        raise InvalidInputError("structure.gaps", "must be a list with one gap fewer than widths")
+    w = [positive(v, join("structure.widths", i)) for i, v in enumerate(widths)]
+    s = [positive(v, join("structure.gaps", i)) for i, v in enumerate(gaps)]
+    return w[0], s[0], w[1], tuple(zip(s[1:], w[2:]))
+
+
 def validate_structure(structure: Any) -> Structure:
     """Validate a `structure-v0` object. Missing optional fields take their defaults."""
     d = require_dict(structure, "structure")
-    check_keys(d, "structure", {"schema", "signal_layer", "w"}, _OPTIONAL)
+    if "widths" in d:  # three or four traces: `w` is not required (and `_lines` refuses it with its reason)
+        check_keys(d, "structure", {"schema", "signal_layer"}, _OPTIONAL | {"w"})
+    else:
+        check_keys(d, "structure", {"schema", "signal_layer", "w"}, _OPTIONAL)
+    lines = _lines(d)
     if d["schema"] != SCHEMA:
         raise InvalidInputError("structure.schema", f"must be '{SCHEMA}'")
 
@@ -162,7 +202,34 @@ def validate_structure(structure: Any) -> Structure:
         raise InvalidInputError("structure", "give either w_top or etch, not both")
 
     s = _optional_positive(d, "s")
-    if coupled and s is None:
+    broadside = d.get("broadside_layer")
+    if broadside is not None:
+        broadside = non_empty_str(broadside, "structure.broadside_layer")
+        if not coupled:
+            raise InvalidInputError("structure.coupled", "a broadside pair is coupled: give true")
+        if s is not None:
+            raise InvalidInputError("structure.s", "a broadside pair has no gap s: its traces are on two layers")
+        for key in ("g", "w_gnd"):
+            if d.get(key) is not None:
+                raise InvalidInputError(join("structure", key), "a broadside pair has no coplanar grounds")
+        if broadside == d.get("signal_layer"):
+            raise InvalidInputError("structure.broadside_layer", "must name a layer other than signal_layer")
+    offset = d.get("broadside_offset")
+    if offset is not None:
+        if broadside is None:
+            raise InvalidInputError("structure.broadside_offset", "only allowed for a broadside pair (broadside_layer)")
+        offset = number(offset, "structure.broadside_offset")
+        if offset < 0:
+            raise InvalidInputError("structure.broadside_offset", "must be ≥ 0")
+    w2 = _optional_positive(d, "w2") if lines is None else lines[2]
+    if lines is not None:
+        s = lines[1]
+    if w2 is not None:
+        if not coupled:
+            raise InvalidInputError("structure.w2", "only allowed for a pair (coupled true)")
+        if w_top is not None:
+            raise InvalidInputError("structure.w_top", "a pair of two widths takes etch for a trapezoid, not w_top")
+    if coupled and s is None and broadside is None:
         raise InvalidInputError("structure.s", "required when coupled is true")
     if not coupled and s is not None:
         raise InvalidInputError("structure.s", "only allowed when coupled is true")
@@ -193,7 +260,7 @@ def validate_structure(structure: Any) -> Structure:
 
     return Structure(
         signal_layer=non_empty_str(d["signal_layer"], "structure.signal_layer"),
-        w=positive(d["w"], "structure.w"),
+        w=positive(d["w"], "structure.w") if lines is None else lines[0],
         family=family,
         coupled=coupled,
         w_top=w_top,
@@ -207,4 +274,8 @@ def validate_structure(structure: Any) -> Structure:
         tolerances=tolerances,
         frequencies_hz=frequencies,
         return_planes=return_planes,
+        broadside_layer=broadside,
+        w2=w2,
+        broadside_offset=0.0 if offset is None else offset,
+        more=() if lines is None else lines[3],
     )

@@ -19,6 +19,10 @@ Supported, single-ended and edge-coupled:
   (the substrate with air below it); grounded coplanar waveguide (`gcpw`): the same with a plane on the
   substrate side. All grounds are one net. A coplanar line has one substrate slab, no
   mask and no cover; with planes on both sides it is not supported.
+- broadside-coupled stripline (`broadside_sl`): two traces of equal width and thickness on two signal layers between two
+  planes, one above the other, centred on x = 0, with only dielectric between them; the stack mirror-symmetric about the
+  plane midway between the traces (slab by slab, the fills included). ``h`` is the lower trace's distance to its plane,
+  ``h_top`` the upper trace's to its plane, ``h_mid`` the distance between the traces.
 Several dielectric slabs per side are resolved for every family: the slab lists run from the trace outwards; a
 single slab keeps the single-slab fields only (``below``, ``above`` None), so those inputs resolve exactly as a
 single-slab line. Every other structure raises UnsupportedStructureError. Lengths are in µm.
@@ -91,6 +95,29 @@ class ResolvedStripline:
     # equal-εr default cannot tell the side; and the coated microstrip's mask layer id.
     fill_ids: tuple[str, ...] = ()
     mask_id: str | None = None
+    # Broadside pair: the distance between the traces (µm), the slabs between them from the lower trace up, and whether
+    # the trace on `signal_layer` is the lower one (conductor 1 of the matrices); None / () / True for every other family.
+    h_mid: float | None = None
+    mid: Slabs = ()
+    signal_lower: bool = True
+    # A pair of two widths: the second trace's bottom and top widths (µm; the trace at larger x of an edge-coupled pair,
+    # the trace on `broadside_layer` of a broadside pair); None when both traces have width w. A broadside pair: the
+    # second trace's thickness ``t2`` (None: t), the fill beside the upper trace (None: er_fill, the lower one's) and the
+    # horizontal distance ``dx`` between the traces' centres.
+    w2: float | None = None
+    w_top2: float | None = None
+    t2: float | None = None
+    er_fill_upper: float | None = None
+    dx: float = 0.0
+    # Three or four traces side by side: the traces after the second, each (gap to its left neighbour, bottom width, top
+    # width) in µm, left to right; () for one trace or a pair.
+    more: tuple[tuple[float, float, float], ...] = ()
+    # For lossy mode, a broadside pair: the stackup ids of the slabs between the traces (from the lower trace up), the
+    # layer(s) the upper trace's fill is made of (``fill_ids`` is the lower trace's), and the two trace layers' ids
+    # (lower, upper).
+    ids_mid: tuple[str, ...] = ()
+    fill_ids_upper: tuple[str, ...] = ()
+    trace_layer_ids: tuple[str, ...] = ()
 
     @property
     def layered(self) -> bool:
@@ -104,6 +131,10 @@ def _reject_unsupported(st: Structure) -> None:
         raise UnsupportedStructureError("analyze() does not synthesize; call synthesize() for solve.mode 'synthesize'")
     if st.w_gnd is not None and st.g is None:
         raise InvalidInputError("structure.w_gnd", "only allowed with a coplanar gap g")
+    if st.more and st.tolerances is not None:
+        raise UnsupportedStructureError("a tolerance band of three or four lines is not supported yet")
+    if st.w2 is not None and st.w2 != st.w and st.tolerances is not None:
+        raise UnsupportedStructureError("a tolerance band of a pair of two widths is not supported yet")
 
 
 @dataclass(frozen=True)
@@ -282,19 +313,24 @@ def check_groove(r: ResolvedStripline) -> None:
     between_traces < y_x < t + on_trace. Refused when 180° − 2θ < 40° (θ > 70°). Lengths µm."""
     if r.family != "coated_ms" or r.s is None or r.mask is None or r.t == 0 or r.w_top >= r.w:
         return
-    m, e = r.mask, (r.w - r.w_top) / 2
+    m, e = r.mask, (r.w - r.w_top) / 2  # one etch factor: the same inset on every trace
     theta = math.degrees(math.atan(r.t / e))
     groove = 180.0 - 2.0 * theta
     if groove >= MIN_GROOVE_DEG - 1e-9:  # 1e-9° for rounding: θ = 70° exactly is accepted
         return
     dxb = m.on_side * math.hypot(r.t, e) / r.t
-    y_x = (2 * dxb - r.s) * r.t / (2 * e)
     top = r.t + m.on_trace
-    if not (m.between_traces < y_x < top):
+    gaps = [("structure.s", r.s)] if not r.more else [(f"structure.gaps[{i}]", s)
+                                                       for i, s in enumerate([r.s, *(g for g, _, _ in r.more)])]
+    for path, s in gaps:
+        y_x = (2 * dxb - s) * r.t / (2 * e)
+        if m.between_traces < y_x < top:
+            break
+    else:
         return
     s_lo, s_hi = max(0.0, 2 * dxb - 2 * e * top / r.t), 2 * dxb - 2 * e * m.between_traces / r.t
     raise InvalidInputError(
-        "structure.s", f"the facing mask coatings of this trapezoid pair leave an air groove of {groove:.4g}° "
+        path, f"the facing mask coatings of this trapezoid pair leave an air groove of {groove:.4g}° "
         f"(base angle {theta:.4g}°) whose apex at {y_x:.4g} µm above the substrate is above between_traces "
         f"({m.between_traces:g} µm) and below the coating top ({top:.4g} µm); grooves below {MIN_GROOVE_DEG:g}° "
         f"(base angle above 70°) are outside the supported domain. Ways out: between_traces above "
@@ -303,10 +339,14 @@ def check_groove(r: ResolvedStripline) -> None:
 
 def resolve(layers: tuple[Layer, ...], st: Structure) -> ResolvedStripline:
     """Detect the family and resolve the geometry: `sym_sl`, `offset_sl`, `surface_ms`, `coated_ms`, `embedded_ms`,
-    `cpw` or `gcpw`; w_top resolved (`top_width`); coated trapezoid pairs checked for a groove below 40°
+    `cpw`, `gcpw` or `broadside_sl`; w_top resolved (`top_width`); coated trapezoid pairs checked for a groove below 40°
     (`check_groove`)."""
     r = _resolve(layers, st)
     r = replace(r, w_top=top_width(st, r.t))
+    if st.w2 is not None and (st.w2 != st.w or st.more):  # the same etch factor; a pair of equal widths stays symmetric
+        r = replace(r, w2=st.w2, w_top2=top_width(replace(st, w=st.w2), r.t))
+    if st.more:
+        r = replace(r, more=tuple((gap, w, top_width(replace(st, w=w), r.t)) for gap, w in st.more))
     check_groove(r)
     return r
 
@@ -322,6 +362,8 @@ def _resolve(layers: tuple[Layer, ...], st: Structure) -> ResolvedStripline:
         raise InvalidInputError("structure.signal_layer", "must be a copper layer with role 'signal'")
 
     # Layers are listed top to bottom: "above" walks towards index 0.
+    if st.broadside_layer is not None:
+        return _broadside(layers, index, i, st)
     up = _reference(layers, i, -1, st.reference_above, "structure.reference_above")
     down = _reference(layers, i, +1, st.reference_below, "structure.reference_below")
     if st.g is not None:
@@ -469,5 +511,61 @@ def _microstrip(st: Structure, signal: Layer, inner: _Walk, outer: _Walk, outwar
         plane_ids=(inner.plane.id,),
         fill_ids=fill_ids,
         mask_id=mask_id,
+    )
+    return _check_override(st, r)
+
+
+def _broadside(layers: tuple[Layer, ...], index: dict[str, int], i: int, st: Structure) -> ResolvedStripline:
+    """A broadside pair: the traces on `signal_layer` and `broadside_layer`, dielectric only between them, a plane
+    beyond each; rectangles (strips for zero thickness). Each trace its own width and thickness, any stack, a horizontal
+    offset between the traces' centres. The tolerance band is refused (UnsupportedStructureError)."""
+    if st.tolerances is not None:
+        raise UnsupportedStructureError("a tolerance band of a broadside pair is not supported yet")
+    if st.w_top is not None or st.etch is not None:
+        raise UnsupportedStructureError("a trapezoidal broadside pair is not supported yet; give rectangles (no w_top or etch)")
+    if st.broadside_layer not in index:
+        raise InvalidInputError("structure.broadside_layer", f"no layer with id '{st.broadside_layer}'")
+    j = index[st.broadside_layer]
+    second = layers[j]
+    if second.kind != "copper" or second.role != "signal":
+        raise InvalidInputError("structure.broadside_layer", "must be a copper layer with role 'signal'")
+    hi, lo = min(i, j), max(i, j)  # layers run top to bottom: the upper trace has the smaller index
+    between = layers[hi + 1:lo]
+    if any(layer.kind != "dielectric" for layer in between):
+        raise UnsupportedStructureError("a broadside pair needs only dielectric between its two traces")
+    upper, lower = layers[hi], layers[lo]
+    up = _reference(layers, hi, -1, st.reference_above, "structure.reference_above")
+    down = _reference(layers, lo, +1, st.reference_below, "structure.reference_below")
+    if up.plane is None or down.plane is None:
+        raise UnsupportedStructureError("a broadside pair needs a plane above its upper trace and below its lower trace")
+    below, above = down.dielectrics, up.dielectrics
+    mid = list(reversed(between))  # from the lower trace up
+    fill_lo, fill_hi = _fill_er(lower, below[0], mid[0]), _fill_er(upper, mid[-1], above[0])
+    layered = len(below) > 1 or len(above) > 1
+    t2 = layers[j].thickness
+    r = ResolvedStripline(
+        family="broadside_sl",
+        w=st.w,
+        t=layers[i].thickness,
+        h=sum(d.thickness for d in below),
+        h_top=sum(d.thickness for d in above),
+        er_below=below[0].material.er,
+        er_above=above[0].material.er,
+        er_fill=fill_lo,
+        below=_slabs(below) if layered else None,
+        above=_slabs(above) if layered else None,
+        ids_below=tuple(d.id for d in below),
+        ids_above=tuple(d.id for d in above),
+        plane_ids=(down.plane.id, up.plane.id),
+        h_mid=sum(d.thickness for d in mid),
+        mid=_slabs(mid),
+        signal_lower=i == lo,
+        t2=None if t2 == layers[i].thickness else t2,
+        er_fill_upper=None if fill_hi == fill_lo else fill_hi,
+        dx=st.broadside_offset,
+        fill_ids=_fill_ids(lower, below[0], mid[0]),
+        ids_mid=tuple(d.id for d in mid),
+        fill_ids_upper=_fill_ids(upper, mid[-1], above[0]),
+        trace_layer_ids=(lower.id, upper.id),
     )
     return _check_override(st, r)
