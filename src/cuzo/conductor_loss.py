@@ -112,14 +112,14 @@ from threadpoolctl import threadpool_limits
 from cuzo.adapt.mqs_estimator import eta2, relative
 from cuzo.errors import InvalidInputError, NodeLimitError, UnsupportedStructureError
 from cuzo.fem.mqs import assemble, solve
-from cuzo.geometry.conductor import LineSection, conductivities, line_section
+from cuzo.geometry.conductor import LineSection, check_thickness, conductivities, line_section
 from cuzo.geometry.families import resolve
 from cuzo.geometry.loss import return_planes
 from cuzo.geometry.stackup import validate_stackup
 from cuzo.geometry.structure import validate_structure
 from cuzo.errors import MeshError
 from cuzo.mesh.conductor import (COMPANION_MIN_ANGLE_DEG, N_FAR, ConductorMesh, Design, design_for, design_union,
-                                      mesh_companion, mesh_section)
+                                      mesh_companion, mesh_section, refuse_above)
 
 logger = logging.getLogger(__name__)
 
@@ -246,6 +246,7 @@ def prepare(stackup: dict, structure: dict) -> tuple[LineSection, tuple[float, .
     r = resolve(layers, st)
     planes = return_planes(st, r, layers)
     sig = conductivities(stackup, st.signal_layer, conductor_layers(st, r))
+    check_thickness(stackup, (st.signal_layer, *conductor_layers(st, r)))
     return line_section(r, planes, sig, st.signal_layer, _UM), tuple(st.frequencies_hz)
 
 
@@ -986,6 +987,7 @@ def _steps(stackup: dict, structure: dict, axis: str, estimator: str, level: int
                 projected = int(LEVEL_NODE_RATIO * len(lower[0].p))
                 raise NodeLimitError(f"the conductor mesh at level {lev} is projected at {projected} nodes (4 × the "
                                      f"{len(lower[0].p)} of level {lev - 1}), above the node limit {limit}", projected)
+            refuse_above(ls.section, design_of(key), lev, limit)
             m = mesh_section(ls.section, design_of(key), lev)
             if len(m.p) > limit:
                 raise InvalidInputError("settings.budget.max_nodes",

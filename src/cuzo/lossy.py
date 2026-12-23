@@ -308,6 +308,18 @@ def conductor_part(stackup: dict, structure: dict, st, r, settings: dict | None 
     return out, CONDUCTOR_MQS if width_check else CONDUCTOR_MQS_NO_WIDTH, [*out["warnings"], *extra]
 
 
+def refuse_zero_thickness(stackup: dict, st, r) -> None:
+    """`InvalidInputError` before any solve for a call that would reach the conductor solve (`conductor_part`: a
+    conductivity given, a family it supports, finite coplanar grounds) with a signal layer of zero thickness."""
+    from cuzo.conductor_loss import conductor_layers
+    from cuzo.geometry.conductor import FAMILIES, check_thickness
+
+    ids = (st.signal_layer, *conductor_layers(st, r))
+    given = any(d.get("conductivity") is not None for d in stackup["layers"] if d.get("id") in ids)
+    if given and r.family in FAMILIES and not (r.family == "gcpw" and r.w_gnd is None):
+        check_thickness(stackup, ids)
+
+
 def roughness_part(stackup: dict, st, r, planes: list[dict]) -> tuple[dict, dict] | None:
     """Conductor roughness: None when no face of the line's copper is rough. Otherwise the inputs are validated
     (`InvalidInputError` with the field path: `roughness.parse`, and a level that would leave a conductor dimension
@@ -566,6 +578,7 @@ def analyze_lossy(stackup: dict, structure: dict, settings: dict | None = None, 
     r = resolve(layers, st)
     losses, loss_warnings = material_losses(stackup, layers, st, r)
     planes = return_planes(st, r, layers)
+    refuse_zero_thickness(stackup, st, r)
     rough = roughness_part(stackup, st, r, planes)  # validated before any solve; (record, faces) or None
     groups = loss_split_groups(r, losses, force=_force_split)
     sink: list = []

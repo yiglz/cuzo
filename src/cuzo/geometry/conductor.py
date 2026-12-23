@@ -35,6 +35,8 @@ from cuzo.mesh.conductor import N_FAR, Quad, Section
 FAMILIES = ("surface_ms", "sym_sl", "offset_sl", "coated_ms", "embedded_ms", "gcpw", "broadside_sl")
 WIDE_GROUND = ("conductor loss needs a finite coplanar ground width (structure.w_gnd): with grounds that reach the box's "
                "walls, R and L have no finite limit")
+ZERO_THICKNESS = ("must be > 0 when the copper's conductivity is given: conductor loss is computed from the current inside "
+                  "the copper. Without a conductivity the call gives the lossless values and the dielectric loss")
 UNEQUAL_NET = "conductor loss: coplanar grounds and a plane of different conductivity are not supported yet"
 BOX_PER_WIDTH = 4.0  # R = 4W: the chosen half-side of the outer box per plane width W
 
@@ -67,6 +69,14 @@ def conductivities(stackup: dict, signal_id: str, plane_ids: tuple[str, ...]) ->
             raise InvalidInputError(path, "must be a finite number > 0 (S/m)")
         out[lid] = float(v)
     return out
+
+
+def check_thickness(stackup: dict, layer_ids: tuple[str, ...]) -> None:
+    """`InvalidInputError` when a copper layer of the conductor solve has zero thickness: the solve meshes the inside of
+    every conductor, and a sheet has none."""
+    for i, d in enumerate(stackup["layers"]):
+        if d.get("id") in layer_ids and d.get("thickness") == 0:
+            raise InvalidInputError(f"stackup.layers[{i}].thickness", ZERO_THICKNESS)
 
 
 def line_section(r: ResolvedStripline, planes_um: list[dict], sigma_by_layer: dict[str, float], signal_id: str,

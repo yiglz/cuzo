@@ -228,6 +228,13 @@ Copyright (C) 2026 Yiğit Gölebatmaz
 
 ## Release notes
 
+### 1.4.1
+
+- Fixed: a lossy call of a broadside pair never returned when an edge of one trace lay exactly above an edge of the other, as for two equal traces without offset.
+- Fixed: a lossy call with a trace of zero thickness never returned. It is now refused with a message.
+- Changed: copper too thin for the node limit is refused within seconds.
+- Every call that returned a result in 1.4.0 returns the same numbers.
+
 ### 1.4.0
 
 - New: broadside-coupled pairs in stripline (`broadside_layer`), pairs of two widths (`w2`) and three or four traces side by side (`widths`, `gaps`), lossless and lossy, with their matrices, modes, skew and estimates. Their default time budget is set per family, from 2 s to 64 s.

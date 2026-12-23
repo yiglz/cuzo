@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cuzo"
-version = "1.4.0"
+version = "1.4.1"
 description = "2D quasi-static field solver for PCB transmission-line cross-sections"
 readme = "README.md"
 authors = [{ name = "Yiğit Gölebatmaz" }]

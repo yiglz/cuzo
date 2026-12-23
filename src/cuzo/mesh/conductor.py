@@ -16,7 +16,7 @@ shear; a symmetry cut gets its opposite face's).
 **The along-face rule** (in the face's own coordinate): between consecutive breakpoints of a face (its ends and its
 feature points, the
 projections of the signal conductors' edges on a plane's long face), cells grow by GROWTH from each graded end up to
-the face's cap, the two ramps meeting in the middle. An end is graded with the first cell h0 = min(h_w, h_c) when it
+the face's cap, the two ramps meeting in the middle. Feature points at one place are one breakpoint (`_distinct`). An end is graded with the first cell h0 = min(h_w, h_c) when it
 is a physical corner (both faces there physical) or a feature point; an end on a symmetry cut is not graded.
 
 **The field region:** gmsh's Frontal-Delaunay with the boundary's node spacing extended inward and a background field,
@@ -54,6 +54,10 @@ mirrored, so opposite sides match by construction), the field region's sizes and
 at the conductors' largest-angle bound; its field region's smallest angle refuses nothing: the caller
 warns below 10° (neither the 12° nor the 20° above applies: it only feeds the estimate).
 
+**Before gmsh is called** (`refuse_above`, `_check_lengths`), since gmsh does not return on a cell of zero length and
+a time budget cannot stop it: a structured list with two nodes at one place raises `MeshError`; a mesh whose structured
+nodes alone are above the caller's node limit raises that limit's error. The count is a lower bound of the mesh's nodes.
+
 **Units:** lengths in metres in and out; gmsh works in units of the reference length ``L_ref`` (the smallest conductor
 dimension), with coordinates rounded to 12 decimals.
 """
@@ -68,7 +72,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from cuzo.errors import MeshError, mesh_error
+from cuzo.errors import InvalidInputError, MeshError, mesh_error
 from cuzo.mesh.base import MIN_ANGLE_DEG
 from cuzo.mesh.guard import gmsh_session
 
@@ -107,6 +111,7 @@ LARGEST_ANGLE_MARGIN_DEG = 1.0
 COMPANION_FACTOR = 2.0
 COMPANION_MIN_ANGLE_DEG = 10.0
 _REL_TOL = 1e-9  # point matching, relative to L_ref (a numerical tolerance)
+ZERO_LENGTH = 1e-13  # a mesh interval at or below this fraction of the box is of zero length (a numerical tolerance)
 
 Point = tuple[float, float]
 
@@ -320,6 +325,16 @@ def _offset(poly: Sequence[Point], ts: Sequence[float]) -> list[Point]:
     return out
 
 
+def _distinct(points: Sequence[float], tol: float) -> tuple[float, ...]:
+    """The feature points of an edge, those within ``tol`` of an earlier one left out (the order kept): two traces' edges
+    exactly above each other ask for one node of the plane, not for two with a cell of zero length between."""
+    out: list[float] = []
+    for d in points:
+        if all(abs(d - e) > tol for e in out):
+            out.append(d)
+    return tuple(out)
+
+
 def _edge_fractions(q: Quad, design: Design, anchors: dict | None = None) -> tuple[list[list[float]], list[Point]]:
     """Level-0 along fractions of every edge (0 … 1 from V_k), opposite edges with equal counts; and the graded points
     (physical corners and feature points, on every edge) for the field region's background. With ``anchors`` (a dict),
@@ -330,8 +345,9 @@ def _edge_fractions(q: Quad, design: Design, anchors: dict | None = None) -> tup
     graded_pts: list[Point] = [v[k] for k in range(4) if corner[k]]
     for src in q.source:
         L = _dist(v[src], v[(src + 1) % 4])
-        cuts = [0.0, *sorted(q.features[src]), L]
-        ends = [design.h0 if corner[src] else None, *([design.h0] * len(q.features[src])),
+        feats = _distinct(q.features[src], _REL_TOL * L)
+        cuts = [0.0, *sorted(feats), L]
+        ends = [design.h0 if corner[src] else None, *([design.h0] * len(feats)),
                 design.h0 if corner[(src + 1) % 4] else None]
         pos = [0.0]
         feat_idx = []
@@ -350,7 +366,7 @@ def _edge_fractions(q: Quad, design: Design, anchors: dict | None = None) -> tup
         fr[(src + 2) % 4] = [1.0 - f for f in reversed(fr[src])]
         for other in (src, (src + 2) % 4):  # the feature points on the source edge and, mirrored, on its opposite
             a, b = v[other], v[(other + 1) % 4]
-            for d in q.features[src]:
+            for d in feats:
                 f = d / L if other == src else 1.0 - d / L
                 graded_pts.append((a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])))
     return [list(f) for f in fr], graded_pts  # type: ignore[arg-type]
@@ -506,6 +522,39 @@ def _check_largest(sec: Section, m: dict, ang: np.ndarray, stage: str, d_min: fl
                                    "(180° minus the polygon's smallest angle, plus the margin)")
 
 
+def refuse_above(sec: Section, design: Design, level: int, limit: int) -> None:
+    """`InvalidInputError` when the structured nodes of ``sec``'s mesh alone are above the node ``limit``, before gmsh is
+    called: first the capped faces' cells, before their lists are built (`graded` leaves no cell above 1.5 times the
+    cap); then every piece's inner grid points and every segment's inner nodes, each once: a lower bound of the mesh's
+    nodes."""
+    def refuse(n: int) -> None:
+        if n > limit:
+            raise InvalidInputError("settings.budget.max_nodes", f"the conductor mesh at level {level} has at least {n} nodes, "
+                                                                 f"above the node limit {limit}")
+
+    refuse(int(sum(_dist(q.vertices[k], q.vertices[(k + 1) % 4]) / (1.5 * q.cap[k]) for q in sec.conductors for k in q.source
+                   if q.cap[k] > 0)) * 2 ** level)
+    tol = _REL_TOL * max(sec.box[1] - sec.box[0], sec.box[3] - sec.box[2])
+    key = lambda a, b: tuple(sorted((round(x / tol), round(y / tol)) for x, y in (a, b)))  # noqa: E731
+    n = 0
+    for q in sec.conductors:
+        pieces, segs, _ = _pieces(q, design, math.isfinite(design.h_w) and design.h_w < design.h_in and q.lossy, level)
+        inner = {key(a, b): len(fr) - 2 for a, b, fr in segs}
+        n += sum(inner.values()) + sum(inner.get(key(v[0], v[1]), 0) * inner.get(key(v[1], v[2]), 0) for v, _ in pieces)
+    refuse(n)
+
+
+def _check_lengths(sec: Section, segs) -> None:
+    """`MeshError` when two consecutive nodes of a structured list lie at one place: gmsh does not return on a cell of
+    zero length."""
+    size = max(sec.box[1] - sec.box[0], sec.box[3] - sec.box[2])
+    for a, b, fr in segs:
+        if float(np.min(np.diff(fr))) * _dist(a, b) <= ZERO_LENGTH * size:
+            raise MeshError("quality", f"the conductor-loss mesh of this cross-section cannot be built: two of its nodes coincide "
+                            f"on the face from ({a[0] * 1e6:.6g}, {a[1] * 1e6:.6g}) to ({b[0] * 1e6:.6g}, {b[1] * 1e6:.6g}) µm; "
+                            f"{_geometry_note(sec)}. The lossless analysis of the same input runs as usual")
+
+
 def mesh_section(sec: Section, design: Design, level: int = 0) -> ConductorMesh:
     """The mesh of ``sec`` at ``level``, the field region's smallest angle checked and retried (module docstring)."""
     t0 = time.perf_counter()
@@ -519,6 +568,7 @@ def mesh_section(sec: Section, design: Design, level: int = 0) -> ConductorMesh:
         gpts += gp
         if q.signal:
             signal_edges += [(q.vertices[k], q.vertices[(k + 1) % 4]) for k in range(4) if q.physical[k]]
+    _check_lengths(sec, segs)
     warnings: list[str] = []
     tried: list[str] = []
     for attempt, factor in enumerate((1.0, *RETRY_SIZE_FACTORS, *FINER_RETRY_SIZE_FACTORS)):
@@ -578,6 +628,7 @@ def mesh_companion(sec: Section, design: Design) -> ConductorMesh:
             signal_edges += [(q.vertices[k], q.vertices[(k + 1) % 4]) for k in range(4) if q.physical[k]]
     sec2 = Section(sec.conductors, sec.box, sec.symmetric,
                    tuple((x0, x1, y0, y1, COMPANION_FACTOR * s) for x0, x1, y0, y1, s in sec.caps))
+    _check_lengths(sec, segs)
     m = _generate(sec2, design, 0, COMPANION_FACTOR, pieces, segs, gpts, signal_edges, d_min)
     ang = _angles(m["p"], m["t"])
     field = ang[m["region"] < 0]
