@@ -228,6 +228,12 @@ Copyright (C) 2026 Yiğit Gölebatmaz
 
 ## Release notes
 
+### 1.4.2
+
+- Fixed: lossy results of a broadside pair without offset used half of the conductance and, in most cases, half of the capacitance: impedance up to twice the right value, attenuation and delay too low. R, L, the lossless results and pairs with an offset were right. Affects 1.4.0 and 1.4.1; please update.
+- New: every lossy call checks its capacitance against its own lossless analysis and ends with an error if the two differ.
+- Every other call returns the same numbers as 1.4.1.
+
 ### 1.4.1
 
 - Fixed: a lossy call of a broadside pair never returned when an edge of one trace lay exactly above an edge of the other, as for two equal traces without offset.

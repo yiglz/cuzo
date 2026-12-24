@@ -19,7 +19,7 @@
 Public API: `analyze`, `synthesize`, `sweep` and `field_map`.
 """
 
-__version__ = "1.4.1"
+__version__ = "1.4.2"
 
 from cuzo.api import analyze  # noqa: E402  (needs __version__ defined first)
 from cuzo.field import field_map  # noqa: E402

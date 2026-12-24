@@ -41,7 +41,7 @@ from cuzo.adapt.loop import AdaptSettings, _gate, adapt, evaluate_fixed
 from cuzo.adapt.loss import bracketed_loss
 from cuzo.adapt.truncation import dirichlet_wall_capacitances
 from cuzo.conductor_loss import COMPANION_CALIBRATED, ONE_MESH_CALIBRATED, matrix_estimates, matrix_truncation
-from cuzo.errors import InvalidInputError, UnsupportedStructureError
+from cuzo.errors import InvalidInputError, SolverError, UnsupportedStructureError
 from cuzo.extract.general import general_line
 from cuzo.extract.lossy_general import dielectric_alpha, general_lossy
 from cuzo.extract.lossy_lines import estimates, estimates_rl, mode, mode_rl
@@ -100,6 +100,11 @@ SPLIT_NOTE = ("the frequency points were evaluated on a separate adaptive analys
 _UM = 1e-6  # m per µm: the API's unit conversion, here for the stack pieces
 
 
+SAME_C0 = 1e-9  # the relative round-off allowed between the lossy call's C0 and the lossless analysis'
+LOSSY_NOT_LOSSLESS = ("the lossy call's capacitance without dielectrics differs from its own lossless analysis by {gap:.3g} "
+                      "(relative); the two must be equal, so no result is returned. This is an error in cuzo, not in the input")
+
+
 def lossless_request(structure: dict) -> dict:
     """The structure of the lossless call: without `solve.frequencies_hz` and `return_planes`."""
     out = {k: v for k, v in structure.items() if k != "return_planes"}
@@ -137,10 +142,11 @@ def problem_at(problem: Problem2D, r, losses: dict[str, DielectricLoss], f_hz: f
 def _combine(kinds: tuple[str, ...], vals: dict[str, tuple], general: bool = False) -> dict:
     """Per mode (C, C0, G/ω, ρ, ρ0) and the C, C0 and G/ω matrices from the parts' values (a single
     line's half doubles; the halves of a pair are its modes; a full-domain pair's modes from its matrices). A general
-    line (``general``): its whole section's matrices and the excitations' estimates, no modes here. A broadside pair's
-    whole section ("broadside") is read as "full"."""
+    line (``general``): its whole section's matrices and the excitations' estimates, no modes here. The half of a broadside
+    pair without offset ("broadside") holds both traces' right halves: doubled, it is read as "full"."""
     if kinds == ("broadside",):
-        kinds, vals = ("full",), {"full": vals["broadside"]}
+        c, c0, g, rel = vals["broadside"]
+        kinds, vals = ("full",), {"full": (2 * c, 2 * c0, 2 * g, rel)}
     if general:
         c, c0, g, rel = vals["full"]
         return {"general": True, "modes": {}, "c": c, "c0": c0, "g": g, "rel": rel}
@@ -177,6 +183,23 @@ def _combine(kinds: tuple[str, ...], vals: dict[str, tuple], general: bool = Fal
     return {"modes": modes, "c": c, "c0": c0, "g": g}
 
 
+def _check_against_lossless(own: dict, solved) -> None:
+    """`SolverError` unless C0 of ``own`` (`_combine`'s, from the analysis' own meshes) is the C0 that the lossless
+    analysis ``solved`` reports, within round-off: the two take the same solved parts, so a difference is a part combined
+    in two ways (a half not doubled), and every value of the lossy call would be wrong with it."""
+    out = solved.result["outputs"]
+    c0 = np.asarray(own["c0"], dtype=float)
+    if out.get("l_matrix") is None:
+        ref = np.array([[out["c0_pul"]]])
+    else:
+        ref = np.linalg.inv(np.array(out["l_matrix"])) / C_LIGHT ** 2
+        if not own.get("general"):  # the pair's modes take the mean of C11 and C22
+            ref = 0.5 * (ref + ref[::-1, ::-1])
+    gap = float(np.abs(c0 - ref).max() / np.abs(ref).max()) if c0.shape == ref.shape else math.inf
+    if not gap <= SAME_C0:
+        raise SolverError(LOSSY_NOT_LOSSLESS.format(gap=gap))
+
+
 def _rel(pt) -> dict | None:
     return pt.rel
 
@@ -187,7 +210,9 @@ def constant_values(solved, r, losses, order: int, general: bool = False) -> dic
     for kind, pt in solved.parts:
         g = bracketed_loss(pt.run.mesh, pt.problem, order, region_tan(pt.problem, r, losses, 0.0))["g"]
         vals[kind] = (pt.c, pt.c0, g, _rel(pt))
-    return _combine(tuple(k for k, _ in solved.parts), vals, general)
+    own = _combine(tuple(k for k, _ in solved.parts), vals, general)
+    _check_against_lossless(own, solved)
+    return own
 
 
 def _evaluate(mesh, problem: Problem2D, r, losses, order: int, s: AdaptSettings, f: float):
@@ -205,11 +230,13 @@ def dependent_values(solved, r, losses, order: int, s: AdaptSettings, freqs, gen
     every point is evaluated again on that final mesh; a point still above err_tol is not converged (warning)."""
     kinds = tuple(k for k, _ in solved.parts)
     per_point = [dict() for _ in freqs]
+    first: dict[str, tuple] = {}  # each part on the analysis' own mesh, before any continuation
     warnings: list[str] = []
     converged = [True] * len(freqs)
     for kind, pt in solved.parts:
         mesh = pt.run.mesh
         evals = [_evaluate(mesh, pt.problem, r, losses, order, s, f) for f in freqs]
+        first[kind] = (evals[0][0].c_reported, evals[0][0].c0_reported, evals[0][1], None)
         worst = max(range(len(freqs)), key=lambda i: _gate(evals[i][0].est))
         if s.err_tol is not None and _gate(evals[worst][0].est) > s.err_tol:
             pf = evals[worst][2]
@@ -226,6 +253,7 @@ def dependent_values(solved, r, losses, order: int, s: AdaptSettings, freqs, gen
                                 f"{len(missed)} frequency point(s) after the one continuation (first {freqs[missed[0]]:g} Hz)")
         for i, (lvl, g, _) in enumerate(evals):
             per_point[i][kind] = (lvl.c_reported, lvl.c0_reported, g, lvl.rel_total if lvl.rel_disc is not None else None)
+    _check_against_lossless(_combine(kinds, first, general), solved)
     return [_combine(kinds, v, general) for v in per_point], warnings, converged
 
 
