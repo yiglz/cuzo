@@ -45,7 +45,7 @@ import numpy as np
 from scipy.constants import c as C_LIGHT
 
 from cuzo.adapt.loop import AdaptSettings, evaluate_fixed
-from cuzo.adapt.truncation import dirichlet_wall_capacitances
+from cuzo.adapt.truncation import WallBracket
 from cuzo.api import Solved, fresh_half, half_problem
 from cuzo.errors import InvalidInputError, UnsupportedStructureError
 from cuzo.geometry.builder import CoplanarSI, MicrostripSI, StriplineSI, etch_factor, morph_breakpoints, with_values
@@ -75,6 +75,10 @@ def resolve_tolerances(tolerances: dict[str, tuple[float, float]], r) -> dict[st
     one of the 2ⁿ corners is a valid input; InvalidInputError with the field path,
     the corner and the limit otherwise. Called at request validation, before any evaluation (`analyze()`,
     `synthesize()`). Returns the same (minus, plus) pairs."""
+    for k in ("w2", "t2", "h_mid"):
+        if k in tolerances:
+            raise InvalidInputError(f"structure.tolerances.{k}", "applies to a pair of two different traces only" if k == "w2" else
+                                    "applies to a broadside pair only")
     if r.layered:
         plan(r, tolerances)  # applicability of every key (raises), then the corners below
         check_corners(tolerances, r)
@@ -677,12 +681,12 @@ class _Band:
 
     def _finish_corner(self, g1, m, problem1, m1, changes: dict[str, float], check_estimate: bool = False) -> _State:
         if m.morphed and check_estimate:  # line map and cpw / gcpw: the corner's estimate is checked too
-            lvl = evaluate_fixed(m.mesh, problem1, self.s, lambda mesh: dirichlet_wall_capacitances(mesh, problem1, self.p.order))
+            lvl = evaluate_fixed(m.mesh, problem1, self.s, WallBracket(problem1, self.p.order))
             if lvl.est["z0"] <= self.p.err_tol:
                 return _State(g1, m.mesh, problem1, m1, _z(self.kind, float(lvl.c_reported[0, 0]), float(lvl.c0_reported[0, 0])))
             m = replace(m, morphed=False, reason=f"estimate {lvl.est['z0']:.2e} on the moved mesh exceeds err_tol")
         if m.morphed:
-            lvl = evaluate_fixed(m.mesh, problem1, self.s, lambda mesh: dirichlet_wall_capacitances(mesh, problem1, self.p.order))
+            lvl = evaluate_fixed(m.mesh, problem1, self.s, WallBracket(problem1, self.p.order))
             return _State(g1, m.mesh, problem1, m1, _z(self.kind, float(lvl.c_reported[0, 0]), float(lvl.c0_reported[0, 0])))
         if m.reason.startswith("estimate"):  # only where the estimate is checked (line map, cpw / gcpw)
             text = f"a corner's estimate on the moved mesh exceeds err_tol ({m.reason}); that corner is analysed afresh"
@@ -712,7 +716,7 @@ class _Band:
 
 
 def tolerance_band(solved: Solved, tolerances: dict[str, tuple[float, float]], r, p, s: AdaptSettings,
-                   band_time_s: float | None = None) -> dict:
+                   band_time_s: float | None = None, pair: tuple | None = None) -> dict:
     """The `tolerance` block of the result for the analysed geometry. ``band_time_s``
     (`settings.budget.band_time_s`): a time budget for the band after the nominal analysis,
     checked before every corner (a fresh corner gets at most the remaining time); when it runs out, the band is the
@@ -723,14 +727,28 @@ def tolerance_band(solved: Solved, tolerances: dict[str, tuple[float, float]], r
     run out), the nominal's band-quantity output is converged (`nominal_converged`, the nominal's
     `quality.converged_by_output` of the quantity) and every fresh corner converged (`fresh_corners_converged`);
     an unconverged nominal adds a warning naming it (an unconverged fresh corner already adds one per corner, and
-    the budget its own). The flag changes no value."""
-    tols = resolve_tolerances(tolerances, r)
-    band = _Band(solved, p, s, r, plan(r, tols) if r.layered else None,
-                 None if band_time_s is None else time.perf_counter() + band_time_s)
+    the budget its own). The flag changes no value.
+
+    ``pair``: (target, inputs, edits, split) of a pair solved whole (`synth.pairs`): the band of that target."""
+    deadline = None if band_time_s is None else time.perf_counter() + band_time_s
+    if pair is None:
+        tols = resolve_tolerances(tolerances, r)
+        band = _Band(solved, p, s, r, plan(r, tols) if r.layered else None, deadline)
+        value_of = lambda k: nominal_value(r, k)  # noqa: E731
+    else:
+        from cuzo.synth.pairs import PairBand
+        name, inputs, edits, split = pair
+        tols, band = dict(tolerances), PairBand(solved, inputs, edits, p, s, name, split, deadline)
+        value_of = band.nominal_value
     if r.mask is not None and r.s is not None and "mask_on_substrate" in tols and "mask_between_traces" not in tols:
         band.warnings.append(BETWEEN_NOTE)  # mask_between_traces keeps its value: the warning says so
-    quantity = "z0" if band.kind == "line" else "z_diff"
-    z = solved.result["outputs"][quantity]
+    if pair is None:
+        quantity = "z0" if band.kind == "line" else "z_diff"
+        z = solved.result["outputs"][quantity]
+        est = solved.result["quality"]["est_error_by_output"][quantity]
+        nominal_converged = bool(solved.result["quality"]["converged_by_output"][quantity])
+    else:
+        quantity, z, est, nominal_converged = band.quantity, band.z, band.est, bool(solved.result["quality"]["converged"])
     sens = band.sensitivities(band.nominal, tols)
     contributions = {k: sorted((sens[k] * plus, -sens[k] * minus)) for k, (minus, plus) in tols.items()}
     size = {k: max(abs(sens[k]) * plus, abs(sens[k]) * minus) for k, (minus, plus) in tols.items()}
@@ -769,8 +787,6 @@ def tolerance_band(solved: Solved, tolerances: dict[str, tuple[float, float]], r
                              f"may be too narrow (converged = false)")
         logger.warning("tolerance: %s", band.warnings[-1])
     zmin, zmax = corners["min"][0], corners["max"][0]
-    est = solved.result["quality"]["est_error_by_output"][quantity]
-    nominal_converged = bool(solved.result["quality"]["converged_by_output"][quantity])
     if not nominal_converged:  # never silent: the band rests on the nominal's mesh and value
         band.warnings.append(f"the nominal analysis's {quantity} is not converged (quality.converged_by_output); the "
                              f"band rests on it (converged = false)")
@@ -783,7 +799,7 @@ def tolerance_band(solved: Solved, tolerances: dict[str, tuple[float, float]], r
         "contributions": {k: list(v) for k, v in contributions.items()},
         "contributions_kind": "linear_approximation",
         "band": {"min": zmin, "max": zmax},
-        "corners": {name: {k: nominal_value(r, k) + d for k, d in changes.items()} for name, (_, changes) in corners.items()},
+        "corners": {name: {k: value_of(k) + d for k, d in changes.items()} for name, (_, changes) in corners.items()},
         "method": method,
         "sensitivity_method": "shape_derivative",
         "warnings": band.warnings,

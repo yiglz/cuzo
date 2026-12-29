@@ -29,17 +29,20 @@ symmetry line to the trace's inner base corner over the trace's height, so that 
 half-gap, whatever s; `d_min` does not contain s.
 
 **The field region's acceptance** (the lossless mesher's angle check is not touched): the first attempt is
-accepted when the field region's smallest angle is at least 12° (`FIELD_MIN_ANGLE_DEG`). Below it the field region's
-size function (its sizes and slope; not the caps) is raised, × 1/0.7, then × 1/0.5 (`RETRY_SIZE_FACTORS`), each retry
+accepted when the field region's smallest angle is at least 12° (`FIELD_MIN_ANGLE_DEG`). Below it a **second attempt**
+meshes the section at the same sizes with aids (`with_aids`): construction lines in the gaps and at the plane ends, and
+smaller cells on a plane's or coplanar ground's face where a conductor lies close to it. It is accepted at 12° too, and
+its points carry estimates like the first's. When it is refused, or cannot be built, the section without aids is
+retried: the field region's size function (its sizes and slope; not the caps) is raised, × 1/0.7, then × 1/0.5 (`RETRY_SIZE_FACTORS`), each retry
 accepted at 20° (`base.MIN_ANGLE_DEG`). Against the conductors' structured nodes,
 which stay, a smaller field size makes thinner triangles, so the downward retry of the lossless mesher is inverted
 here. When all three fail, two more attempts make the field region finer, × 0.7 then × 0.5
 (`FINER_RETRY_SIZE_FACTORS`), each accepted at 20°: where a structured face's spacing lies far
 below the field's size beside it (a return plane's far end, a mildly near-triangular top face), a finer field meets it at
-better angles. All five failing → `MeshError` stage "quality", its message listing every attempt.
-A mesh accepted at any retry differs from the level's own field region (at × 1/0.5 its background equals the level
-below's); the failed attempts are warnings, the count is `attempts` (1 – 5), and the caller reports no estimates from a
-mesh accepted at a retry.
+better angles. All six failing → `MeshError` stage "quality", its message listing every attempt.
+A mesh accepted at a retry differs from the level's own field region (at × 1/0.5 its background equals the level
+below's); the failed attempts are warnings, the count is `attempts` (1 – 6), and the caller reports no estimates from a
+mesh accepted at a retry (`attempts` > 1 and no `aided` section).
 Conductor pieces get no smallest-angle bound; their largest angle must not exceed 180° − θ_min + m
 (m = `LARGEST_ANGLE_MARGIN_DEG`, set from measured angles), else `MeshError` stage
 "quality"; θ_min is each piece's own polygon's, its triangles found by their centroids (`_check_largest`;
@@ -48,11 +51,13 @@ gcpw's ground and plane share one conductor index).
 **Levels:** level L halves every structured 1D interval L times and divides the field region's sizes and slope by
 2^L (r = 2 exactly in every structured piece).
 
-**The level −1 companion** (`mesh_companion`, for the error estimate E-C, the companion-mesh estimate):
+**The level −1 companions** (for the error estimate E-C, the companion-mesh estimate). The first (`mesh_companion`):
 level 0's structured lists thinned to every other point (`_thin`; a source side thinned once, its opposite side
 mirrored, so opposite sides match by construction), the field region's sizes and slope doubled; one attempt, accepted
 at the conductors' largest-angle bound; its field region's smallest angle refuses nothing: the caller
-warns below 10° (neither the 12° nor the 20° above applies: it only feeds the estimate).
+warns below 10° (neither the 12° nor the 20° above applies: it only feeds the estimate). The second
+(`mesh_even_companion`) differs through a conductor's thickness only: every cell there is about twice level 0's, the
+middle ones included, which `_thin` can leave as they are.
 
 **Before gmsh is called** (`refuse_above`, `_check_lengths`), since gmsh does not return on a cell of zero length and
 a time budget cannot stop it: a structured list with two nodes at one place raises `MeshError`; a mesh whose structured
@@ -68,11 +73,11 @@ import logging
 import math
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
-from cuzo.errors import InvalidInputError, MeshError, mesh_error
+from cuzo.errors import InvalidInputError, MeshError, NativeMeshError, mesh_error
 from cuzo.mesh.base import MIN_ANGLE_DEG
 from cuzo.mesh.guard import gmsh_session
 
@@ -110,6 +115,16 @@ LARGEST_ANGLE_MARGIN_DEG = 1.0
 # caller warns.
 COMPANION_FACTOR = 2.0
 COMPANION_MIN_ANGLE_DEG = 10.0
+# The fewest cells the even companion's list keeps between its skin layers, so that halving it still coarsens every cell
+# by about 2; this project's choice.
+EVEN_CORE_CELLS = 5
+# The aids of a refused section's second attempt (`with_aids`), choices of this project: a gap line's reach beyond the
+# conductors in gap widths, and the largest cell of a coarse face under a layer in layer heights.
+LINE_REACH = 1.0
+LAYER_CELL = 0.5
+# A gap wider than this many times its line's length gets no line: so short a line between two planes only disturbs the
+# field region there. This project's choice.
+WIDE_GAP = 2.0
 _REL_TOL = 1e-9  # point matching, relative to L_ref (a numerical tolerance)
 ZERO_LENGTH = 1e-13  # a mesh interval at or below this fraction of the box is of zero length (a numerical tolerance)
 
@@ -128,6 +143,7 @@ class Quad:
     cap: tuple[float, float, float, float] = (math.inf,) * 4  # per edge, the largest along-face cell (m)
     lossy: bool = True  # skin layers at its physical faces when the design has them
     signal: bool = True  # a signal conductor (its faces enter the field region's face field)
+    spans: tuple[tuple[float, float, float], ...] = ()  # (x0, x1, size): the largest cell of a horizontal source face there
 
 
 def _geometry_note(sec: "Section") -> str:
@@ -160,6 +176,8 @@ class Section:
     # field-region size caps: (x0, x1, y0, y1, size) rectangles (m), one more term of the background field (a pair's
     # half-gap)
     caps: tuple[tuple[float, float, float, float, float], ...] = ()
+    lines: tuple[tuple[Point, Point], ...] = ()  # construction lines in the field region: the mesh conforms to them
+    aids: bool = True  # a refused first attempt is followed by one on the section with its aids (`with_aids`)
 
 
 @dataclass(frozen=True)
@@ -188,6 +206,7 @@ class ConductorMesh:
     mesh_s: float
     attempts: int
     warnings: list[str] = field(default_factory=list)
+    aided: "Section | None" = None  # the section with its aids, when the mesh is the second attempt's (`with_aids`)
 
 
 def design_for(delta: float, d_min: float, h_far: float) -> Design:
@@ -281,8 +300,8 @@ def _refine(fr: Sequence[float], level: int) -> list[float]:
     return out
 
 
-def _trim(fr: Sequence[float], length: float, ta: float, tb: float) -> list[float]:
-    """The face's fractions restricted to [ta, length − tb], as fractions of that span: a point
+def _trim_points(fr: Sequence[float], length: float, ta: float, tb: float) -> list[float]:
+    """The face's points restricted to [ta, length − tb], both ends included: a point
     closer to an end than half its spacing to its inner neighbour is dropped."""
     s = [f * length for f in fr]
     lo, hi = ta, length - tb
@@ -293,7 +312,17 @@ def _trim(fr: Sequence[float], length: float, ta: float, tb: float) -> list[floa
         mid = mid[:-1]
     if len(mid) == 1 and min(mid[0] - lo, hi - mid[0]) < 0.25 * (hi - lo):
         mid = []
-    return [0.0, *((v - lo) / (hi - lo) for v in mid), 1.0]
+    return [lo, *mid, hi]
+
+
+def _fractions(s: Sequence[float]) -> list[float]:
+    """Ascending points as fractions of their span."""
+    return [0.0, *((v - s[0]) / (s[-1] - s[0]) for v in s[1:-1]), 1.0]
+
+
+def _trim(fr: Sequence[float], length: float, ta: float, tb: float) -> list[float]:
+    """`_trim_points` as fractions of the span."""
+    return _fractions(_trim_points(fr, length, ta, tb))
 
 
 def _dist(a: Point, b: Point) -> float:
@@ -354,6 +383,10 @@ def _edge_fractions(q: Quad, design: Design, anchors: dict | None = None) -> tup
         for i in range(len(cuts) - 1):
             span = cuts[i + 1] - cuts[i]
             hmax = q.cap[src] if q.cap[src] > 0 else design.h_far  # cap 0: the far size (a plane's long face)
+            if q.spans and v[src][1] == v[(src + 1) % 4][1]:
+                xa, xb = (v[src][0] + (v[(src + 1) % 4][0] - v[src][0]) * (cuts[j] / L) for j in (i, i + 1))
+                xm = 0.5 * (xa + xb)
+                hmax = min([hmax, *(size for x0, x1, size in q.spans if x0 < xm < x1)])
             seg = graded(span, ends[i], ends[i + 1], hmax, design.growth)
             pos += [cuts[i] + s for s in seg[1:]]
             if i < len(cuts) - 2:
@@ -409,9 +442,50 @@ def _thin(fr: Sequence[float], anchors: set[int]) -> list[float]:
     return [fr[i] for i in idx]
 
 
-def _pieces(q: Quad, design: Design, layers: bool, level: int, thin: bool = False):
+def _halve(fr: Sequence[float], anchors: set[int]) -> list[float]:
+    """The even companion's thinning through a conductor's thickness: between consecutive anchors a run of m cells becomes
+    m / 2 cells, rounded down (up below 5 cells), their ends at equal steps of the run's index, linear between two
+    points of the list. Every cell grows by about 2, the middle and the ends of the run alike."""
+    n = len(fr) - 1
+    an = sorted({0, n} | {i for i in anchors if 0 < i < n})
+    out = [fr[0]]
+    for s, e in zip(an[:-1], an[1:]):
+        m = e - s
+        k = (m + 1) // 2 if m < 5 else m // 2
+        for j in range(1, k):
+            i, w = divmod(j * m, k)
+            out.append(fr[s + i] + (w / k) * (fr[s + i + 1] - fr[s + i]) if w else fr[s + i])
+        out.append(fr[e])
+    return out
+
+
+def _short_source(q: Quad) -> int:
+    """The source side that runs through the conductor's thickness: the shorter of the two."""
+    return min(q.source, key=lambda k: _dist(q.vertices[k], q.vertices[(k + 1) % 4]))
+
+
+def _even_depth(q: Quad, design: Design, lay: Sequence[float], fr: Sequence[float]) -> int:
+    """The node of the skin layers' list ``lay`` at which the even companion's layers end: the last even one that leaves at
+    least `EVEN_CORE_CELLS` cells between the layers, never below the second; a layer of one cell stays. ``fr`` the
+    list of the side through the thickness."""
+    n = len(lay) - 1
+    if n == 1:
+        return 1
+    k = _short_source(q)
+    ends = [q.physical[k - 1], q.physical[(k + 1) % 4]]
+    length = _dist(q.vertices[k], q.vertices[(k + 1) % 4])
+    core = len(_trim_points(fr, length, design.thickness * ends[0], design.thickness * ends[1])) - 1
+    j = n - n % 2
+    while core + sum(ends) * (n - j) < EVEN_CORE_CELLS and j > 2:
+        j -= 2
+    return j
+
+
+def _pieces(q: Quad, design: Design, layers: bool, level: int, thin: bool = False, even: bool = False):
     """[(polygon, region)], [(a, b, fractions a → b)] for one conductor (metres). ``thin``: the level −1 companion's
-    structured lists (level 0's, thinned by `_thin`; level must be 0)."""
+    structured lists (level 0's, thinned by `_thin`; level must be 0). ``even`` (with ``thin``): the even companion's:
+    through the thickness the skin layers and the core are read as one list. Its layers are pairs of level 0's cells and
+    end at `_even_depth`; the rest of the thickness is thinned by `_halve`, the lists along the faces by `_thin`."""
     v = list(q.vertices)
     feat: dict = {}
     base, graded_pts = _edge_fractions(q, design, feat if thin else None)
@@ -420,15 +494,21 @@ def _pieces(q: Quad, design: Design, layers: bool, level: int, thin: bool = Fals
     if not layers:
         if thin:  # thin the source side; the opposite side takes it mirrored
             for src in q.source:
-                base[src] = _thin(base[src], feat.get(src, set()))
+                base[src] = (_halve if even and src == _short_source(q) else _thin)(base[src], feat.get(src, set()))
                 base[(src + 2) % 4] = [1.0 - f for f in reversed(base[src])]
         return [(v, q.index)], [(v[k], v[(k + 1) % 4], _refine(base[k], level)) for k in range(4)], graded_pts
     T = design.thickness
+    lay0 = _layer(design.h_w, design.growth, T)
+    cut = len(lay0) - 1
+    if even:
+        cut = _even_depth(q, design, lay0, base[_short_source(q)])
+        T *= lay0[cut]
     ts = [T if q.physical[k] else 0.0 for k in range(4)]
     inner = _offset(v, ts)
-    lay = _refine(_layer(design.h_w, design.growth, T), level)
-    if thin:
-        lay = _thin(lay, set())
+    if even:
+        lay = [f / lay0[cut] for f in (lay0[:cut + 1:2] if cut % 2 == 0 else lay0)]
+    else:
+        lay = _thin(lay0, set()) if thin else _refine(lay0, level)
     tol = _REL_TOL * max(_dist(v[0], v[2]), _dist(v[1], v[3]))
     feet = {}
     for k in range(4):  # the feet of inner vertex k on edge k (A_k) and on edge k − 1 (B_{k−1})
@@ -446,6 +526,16 @@ def _pieces(q: Quad, design: Design, layers: bool, level: int, thin: bool = Fals
         k = src if q.physical[src] or not q.physical[opp] else opp
         a, b = v[k], v[(k + 1) % 4]
         A, B = feet[(k, "A")], feet[((k + 1) % 4, "B")]
+        if even:  # level 0's points between the companion's feet: the rest of its layers, its core, the rest of its layers
+            depth, length = lay0[cut], _dist(a, b)
+            la, lb = _dist(a, A) / depth, _dist(B, b) / depth  # level 0's own layers along this face
+            s = _trim_points(base[k], length, la, lb)
+            s = [f * la for f in lay0[cut:-1] if la > 0] + s + [length - f * lb for f in reversed(lay0[cut:-1]) if lb > 0]
+            want = {base[k][i] * length for i in feat.get(k, set())}
+            thinned = _halve if src == _short_source(q) else _thin
+            trimmed[k] = thinned(_fractions(s), {j for j, x in enumerate(s) if x in want})
+            trimmed[(k + 2) % 4] = [1.0 - f for f in reversed(trimmed[k])]
+            continue
         trimmed[k] = _refine(_trim(base[k], _dist(a, b), _dist(a, A), _dist(B, b)), level)
         if thin:  # the feature points that survive the trim, found by the trim's own arithmetic, then the thinning
             length = _dist(a, b)
@@ -555,33 +645,56 @@ def _check_lengths(sec: Section, segs) -> None:
                             f"{_geometry_note(sec)}. The lossless analysis of the same input runs as usual")
 
 
-def mesh_section(sec: Section, design: Design, level: int = 0) -> ConductorMesh:
-    """The mesh of ``sec`` at ``level``, the field region's smallest angle checked and retried (module docstring)."""
-    t0 = time.perf_counter()
-    d_min = min(min(_dist(q.vertices[k], q.vertices[(k + 1) % 4]) for k in range(4)) for q in sec.conductors)
-    layers = math.isfinite(design.h_w) and design.h_w < design.h_in
+def _parts(sec: Section, design: Design, layers: bool, level: int, thin: bool = False, even: bool = False):
+    """Every conductor's structured pieces, face segments and graded points (`_pieces`), and the signal faces."""
     pieces, segs, gpts, signal_edges = [], [], [], []
     for q in sec.conductors:
-        pc, sg, gp = _pieces(q, design, layers and q.lossy, level)
+        pc, sg, gp = _pieces(q, design, layers and q.lossy, level, thin, even)
         pieces += pc
         segs += sg
         gpts += gp
         if q.signal:
             signal_edges += [(q.vertices[k], q.vertices[(k + 1) % 4]) for k in range(4) if q.physical[k]]
-    _check_lengths(sec, segs)
+    return pieces, segs, gpts, signal_edges
+
+
+def mesh_section(sec: Section, design: Design, level: int = 0) -> ConductorMesh:
+    """The mesh of ``sec`` at ``level``, the field region's smallest angle checked and retried (module docstring)."""
+    t0 = time.perf_counter()
+    d_min = min(min(_dist(q.vertices[k], q.vertices[(k + 1) % 4]) for k in range(4)) for q in sec.conductors)
+    layers = math.isfinite(design.h_w) and design.h_w < design.h_in
+    parts = _parts(sec, design, layers, level)
+    _check_lengths(sec, parts[1])
     warnings: list[str] = []
     tried: list[str] = []
-    for attempt, factor in enumerate((1.0, *RETRY_SIZE_FACTORS, *FINER_RETRY_SIZE_FACTORS)):
-        m = _generate(sec, design, level, factor, pieces, segs, gpts, signal_edges, d_min)
+    for attempt, factor in enumerate((1.0, None, *RETRY_SIZE_FACTORS, *FINER_RETRY_SIZE_FACTORS)):
+        aided = None
+        if factor is None:  # the second attempt: the first's sizes on the section with its aids
+            if not sec.aids:
+                continue
+            aided = with_aids(sec, design)
+            try:
+                aided_parts = _parts(aided, design, layers, level)
+                _check_lengths(aided, aided_parts[1])
+                m = _generate(aided, design, level, 1.0, *aided_parts, d_min)
+            except MeshError as exc:  # not built: the retries follow
+                if isinstance(exc, NativeMeshError):
+                    raise
+                tried.append("not built with construction lines")
+                warnings.append(f"conductor mesh: not built with construction lines ({exc})")
+                continue
+        else:
+            m = _generate(sec, design, level, factor, *parts, d_min)
         fa = _angles(m["p"], m["t"])[m["region"] < 0]
         worst = float(fa.min()) if len(fa) else 180.0
-        bound = FIELD_MIN_ANGLE_DEG if attempt == 0 else MIN_ANGLE_DEG
+        bound = FIELD_MIN_ANGLE_DEG if attempt <= 1 else MIN_ANGLE_DEG
         if worst >= bound:
             break
-        tried.append(f"{worst:.2f}° at size × {factor:g}")
-        warnings.append(f"conductor mesh: field-region angle {worst:.2f}° below {bound:g}° at size × {factor:g}")
+        how = "with construction lines" if factor is None else f"at size × {factor:g}"
+        tried.append(f"{worst:.2f}° {how}")
+        warnings.append(f"conductor mesh: field-region angle {worst:.2f}° below {bound:g}° {how}")
     else:
-        # each attempt's size and acceptance angle (FIELD_MIN_ANGLE_DEG, then MIN_ANGLE_DEG)
+        # each attempt's size and acceptance angle (FIELD_MIN_ANGLE_DEG twice, then MIN_ANGLE_DEG)
         raise MeshError("quality", f"the conductor-loss mesh of this cross-section cannot be built: the field region's smallest "
                         f"angle stays below its acceptance angle at all {len(tried)} attempts: {'; '.join(tried)}; "
                         f"{_geometry_note(sec)}. The lossless analysis of the same input runs as usual")
@@ -599,10 +712,63 @@ def mesh_section(sec: Section, design: Design, level: int = 0) -> ConductorMesh:
     out = ConductorMesh(p=m["p"], t=m["t"], region=m["region"], sym_nodes=np.flatnonzero(on_sym),
                         box_nodes=np.flatnonzero(on_box), min_angle_field_deg=worst, max_angle_deg=max_angle,
                         triangles_per_conductor=tri, layers=layers, mesh_s=time.perf_counter() - t0,
-                        attempts=attempt + 1, warnings=warnings)
+                        attempts=len(tried) + 1, warnings=warnings, aided=aided)
     logger.debug("conductor mesh level %d: %d nodes, %d triangles, field angle %.2f°, %d attempt(s), %.3f s", level,
                  len(out.p), len(out.t), worst, out.attempts, out.mesh_s)
     return out
+
+
+def with_aids(sec: Section, design: Design) -> Section:
+    """``sec`` with the aids of a second attempt; sizes in the field region are the design's own.
+
+    *Gap lines:* a vertical construction line at the centre of every gap between conductors side by side; it reaches
+    LINE_REACH gap widths beyond them, at most half way to the plane below and above (or the box); none where the gap is
+    wider than WIDE_GAP times the line's length.
+    *Plane ends:* where two planes end above each other, a vertical line from corner to corner.
+    *Near nodes:* feature points of a plane closer than the first cell h0 are one (two edges almost above each other).
+    *Layers:* where a conductor faces a plane or a coplanar ground across a layer of height h, and under the gaps of a
+    row, the cells of a coarse face (a plane's or a ground's, which otherwise grow to the far size) are at most
+    LAYER_CELL·h between the facing ends.
+    A cell of length L allows no field angle above atan(2h / L), and a long cell under a fine field much less."""
+    box = [(min(v[0] for v in q.vertices), max(v[0] for v in q.vertices), min(v[1] for v in q.vertices),
+            max(v[1] for v in q.vertices)) for q in sec.conductors]
+    tol = 1e-9 * (sec.box[1] - sec.box[0])
+    sig = [b for b, q in zip(box, sec.conductors) if q.signal]
+    lo, hi = min(b[2] for b in sig), max(b[3] for b in sig)
+    row = [b[2] < hi - tol and b[3] > lo + tol for b in box]  # the traces and coplanar grounds; the others are planes
+    below = max((b[3] for b, r in zip(box, row) if not r and b[3] <= lo + tol), default=sec.box[2])
+    above = min((b[2] for b, r in zip(box, row) if not r and b[2] >= hi - tol), default=sec.box[3])
+    level = sorted((b for b, r in zip(box, row) if r), key=lambda b: b[0])
+    lines = []
+    for a, c in zip(level, level[1:]):
+        s, x, y0, y1 = c[0] - a[1], 0.5 * (a[1] + c[0]), min(a[2], c[2]), max(a[3], c[3])
+        if s > tol and min(a[3], c[3]) > max(a[2], c[2]) + tol:
+            ya, yb = max(y0 - LINE_REACH * s, 0.5 * (y0 + below)), min(y1 + LINE_REACH * s, 0.5 * (y1 + above))
+            if s <= WIDE_GAP * (yb - ya):
+                lines.append(((x, ya), (x, yb)))
+    planes = [b for b, r in zip(box, row) if not r]
+    if len(planes) == 2:  # the open space between the ends of two planes: a line from corner to corner at each end
+        p0, p1 = sorted(planes, key=lambda b: b[2])
+        for k in (0, 1):
+            if abs(p0[k] - p1[k]) <= tol and sec.box[k] != p0[k]:
+                lines.append(((p0[k], p0[3]), (p1[k], p1[2])))
+    out = []
+    for i, q in enumerate(sec.conductors):
+        spans = []
+        if not q.signal:
+            for j, c in enumerate(box):
+                h = max(c[2] - box[i][3], box[i][2] - c[3])
+                x0, x1 = max(c[0], box[i][0]), min(c[1], box[i][1])
+                if j != i and h > tol and x1 - x0 > tol and (row[i] or row[j]):
+                    spans.append((x0, x1, LAYER_CELL * h))
+            if not row[i]:  # under a gap of the row, where a gap line can end near this face: the smaller neighbour's size
+                for a, c in zip(level, level[1:]):
+                    hs = [max(b[2] - box[i][3], box[i][2] - b[3]) for b in (a, c)]
+                    if c[0] - a[1] > tol and min(hs) > tol:
+                        spans.append((a[1], c[0], LAYER_CELL * min(hs)))
+        out.append(q if q.signal else replace(q, spans=tuple(spans),
+                                              features=tuple(_distinct(f, design.h0) for f in q.features)))
+    return replace(sec, conductors=tuple(out), lines=tuple(lines))
 
 
 def mesh_companion(sec: Section, design: Design) -> ConductorMesh:
@@ -615,21 +781,28 @@ def mesh_companion(sec: Section, design: Design) -> ConductorMesh:
     region's smallest angle refuses nothing (no floor is set); it is returned (`min_angle_field_deg`), and the caller
     warns below `COMPANION_MIN_ANGLE_DEG` (10°). Level 0's bounds are not applied to the companion, which only feeds the
     estimate. The field angle is logged at DEBUG."""
+    return _companion(sec, design)
+
+
+def mesh_even_companion(sec: Section, design: Design) -> ConductorMesh | None:
+    """The second companion: `mesh_companion` with every cell through a conductor's thickness about twice level 0's, the
+    middle ones included (`_pieces` with ``even``). `_thin` leaves an odd run's coarse end or middle cell as it is; on
+    thin conductors that hides most of R's error from the first companion. None where both have the same lists."""
+    layers = math.isfinite(design.h_w) and design.h_w < design.h_in
+    if _parts(sec, design, layers, 0, thin=True)[1] == _parts(sec, design, layers, 0, thin=True, even=True)[1]:
+        return None
+    return _companion(sec, design, even=True)
+
+
+def _companion(sec: Section, design: Design, even: bool = False) -> ConductorMesh:
     t0 = time.perf_counter()
     d_min = min(min(_dist(q.vertices[k], q.vertices[(k + 1) % 4]) for k in range(4)) for q in sec.conductors)
     layers = math.isfinite(design.h_w) and design.h_w < design.h_in
-    pieces, segs, gpts, signal_edges = [], [], [], []
-    for q in sec.conductors:
-        pc, sg, gp = _pieces(q, design, layers and q.lossy, 0, thin=True)
-        pieces += pc
-        segs += sg
-        gpts += gp
-        if q.signal:
-            signal_edges += [(q.vertices[k], q.vertices[(k + 1) % 4]) for k in range(4) if q.physical[k]]
+    parts = _parts(sec, design, layers, 0, thin=True, even=even)
     sec2 = Section(sec.conductors, sec.box, sec.symmetric,
-                   tuple((x0, x1, y0, y1, COMPANION_FACTOR * s) for x0, x1, y0, y1, s in sec.caps))
-    _check_lengths(sec, segs)
-    m = _generate(sec2, design, 0, COMPANION_FACTOR, pieces, segs, gpts, signal_edges, d_min)
+                   tuple((x0, x1, y0, y1, COMPANION_FACTOR * s) for x0, x1, y0, y1, s in sec.caps), sec.lines)
+    _check_lengths(sec, parts[1])
+    m = _generate(sec2, design, 0, COMPANION_FACTOR, *parts, d_min)
     ang = _angles(m["p"], m["t"])
     field = ang[m["region"] < 0]
     worst = float(field.min()) if len(field) else 180.0
@@ -673,10 +846,11 @@ def _generate(sec: Section, design: Design, level: int, factor: float, pieces, s
                 pts = [occ.addPoint(*P(pt), 0) for pt in poly]
                 lines = [occ.addLine(pts[i], pts[(i + 1) % len(pts)]) for i in range(len(pts))]
                 tools.append((2, occ.addPlaneSurface([occ.addCurveLoop(lines)])))
-            _, out_map = occ.fragment([(2, box)], tools)
+            marks = [(1, occ.addLine(occ.addPoint(*P(a), 0), occ.addPoint(*P(b), 0))) for a, b in sec.lines]
+            _, out_map = occ.fragment([(2, box)], tools + marks)
             occ.synchronize()
             surf_region, surf_piece = {}, {}
-            for i, outs in enumerate(out_map[1:]):
+            for i, outs in enumerate(out_map[1:1 + len(tools)]):
                 if len(outs) != 1:
                     raise mesh_error("conductor", f"piece {i}: {len(outs)} surfaces after the fragment")
                 surf_piece[outs[0][1]] = i

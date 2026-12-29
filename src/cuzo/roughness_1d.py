@@ -40,6 +40,7 @@ RANGE_RQ = 5.0  # the range's outer end x_o = −5Rq (Gold–Helmreich Figs. 10,
 # cells per min(Rq, δ) across the band at level 0: the grid of an independent 1-D finite-difference solve that matched
 # the smooth limit Z_s within 1e-6 and agreed with its 2x and 4x refinements within 1e-6
 K_BAND = 512
+MAX_CELLS = 5e7  # 6 GB and half a minute per face and frequency
 # refinements of that grid: none. Over Rq 0.1 – 3 µm and 1 kHz – 100 GHz the change to the next level is at most
 # 2.26e-8 (second order), while the round-off grows with refinement (4.5e-11 at level 0, 5.0e-9 at level 3)
 LEVEL = 0
@@ -63,6 +64,11 @@ class FaceImpedance:
 def skin_depth(f_hz: float, sigma: float) -> float:
     """δ = √(2/(ωμ0σ)) (m)."""
     return math.sqrt(2.0 / (2.0 * math.pi * f_hz * MU0 * sigma))
+
+
+def too_deep(f_hz: float, rq_m: float, sigma: float) -> bool:
+    """Whether the profile is so much deeper than the skin depth that its grid has more than `MAX_CELLS` cells."""
+    return f_hz > 0 and 2.0 * RANGE_RQ * rq_m / min(rq_m, skin_depth(f_hz, sigma)) * K_BAND > MAX_CELLS
 
 
 def _grid(rq: float, delta: float, level: int) -> np.ndarray:

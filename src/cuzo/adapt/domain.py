@@ -32,7 +32,7 @@ from collections.abc import Callable
 from dataclasses import replace
 
 from cuzo.adapt.loop import AdaptResult, AdaptSettings, _gate, adapt, node_limit
-from cuzo.adapt.truncation import dirichlet_wall_capacitances
+from cuzo.adapt.truncation import WallBracket
 from cuzo.errors import InvalidInputError, NodeLimitError
 from cuzo.mesh.base import MeshSettings, Problem2D, projected_box_nodes
 from cuzo.mesh.gmsh_backend import GmshMesher, MeshCache
@@ -132,7 +132,7 @@ def adapt_growing(make_problem: Callable[[float], Problem2D], make_initial: Call
         remaining = None if s.time_s is None else s.time_s - elapsed
         try:
             run = adapt(problem, initial, replace(s, time_s=remaining), mesh=mesh,
-                        bracket=lambda m, p=problem: dirichlet_wall_capacitances(m, p, order))
+                        bracket=WallBracket(problem, order))
         except InvalidInputError:
             if last is None:
                 raise
@@ -186,7 +186,7 @@ def _adapt_jumping(make_problem: Callable[[float], Problem2D], make_initial: Cal
         remaining = None if s.time_s is None else s.time_s - elapsed
         try:
             run = adapt(problem, initial, replace(s, time_s=remaining), mesh=mesh,
-                        bracket=lambda m, p=problem: dirichlet_wall_capacitances(m, p, order))
+                        bracket=WallBracket(problem, order))
         except InvalidInputError:
             if last is None:
                 raise

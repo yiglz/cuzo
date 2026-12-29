@@ -37,14 +37,18 @@ import numpy as np
 from scipy.constants import c as C_LIGHT
 
 from cuzo import __version__
-from cuzo.adapt.loop import AdaptSettings, _gate, adapt, evaluate_fixed
+from cuzo.adapt.loop import AdaptSettings, _estimates, _gate, adapt, evaluate_fixed
 from cuzo.adapt.loss import bracketed_loss
-from cuzo.adapt.truncation import dirichlet_wall_capacitances
-from cuzo.conductor_loss import COMPANION_CALIBRATED, ONE_MESH_CALIBRATED, matrix_estimates, matrix_truncation
+from cuzo.adapt.truncation import WallBracket
+from cuzo.conductor_loss import (COMPANION_CALIBRATED, NODE_CEILING, ONE_MESH_CALIBRATED, matrix_estimates,
+                                 matrix_truncation)
 from cuzo.errors import InvalidInputError, SolverError, UnsupportedStructureError
-from cuzo.extract.general import general_line
-from cuzo.extract.lossy_general import dielectric_alpha, general_lossy
+from cuzo.extract.general import excitations, general_line
+from cuzo.extract.lossy_general import dielectric_alpha, general_lossy, roughness_shares
 from cuzo.extract.lossy_lines import estimates, estimates_rl, mode, mode_rl
+from cuzo.extract.modal import mutual_estimate
+from cuzo.geometry.copper_faces import CopperFaces, place
+from cuzo.geometry.extremes import extreme_conductivity, farthest_length
 from cuzo.geometry.families import resolve
 from cuzo.geometry.loss import (DielectricLoss, loss_split_groups, material_losses, region_keys, return_planes,
                                      stack_pieces)
@@ -53,6 +57,7 @@ from cuzo.geometry.structure import validate_structure
 from cuzo.hashing import input_hash
 from cuzo.laminates import resolve as resolve_library, result_record, with_entries
 from cuzo.mesh.base import MeshSettings, Problem2D, Rect
+from cuzo.plane_width import width_change
 from cuzo.presets import preset
 
 logger = logging.getLogger(__name__)
@@ -95,6 +100,7 @@ GENERAL_WIDTH_WARNING = ("the return-width check is not available for a line of 
                          "read width_checked false")
 GENERAL_DC_NOTE = ("at f = 0 the modal quantities of a line of several different traces are null: alpha = beta = 0, "
                    "eps_eff and the characteristic impedances have no finite limit")
+NODE_FAR = 100.0  # a length this many times the typical one is named as the cause of a too large conductor mesh
 SPLIT_NOTE = ("the frequency points were evaluated on a separate adaptive analysis of the cross-section split where "
               "dielectrics of equal εr differ in loss; their C differs from the lossless block's within the estimates")
 _UM = 1e-6  # m per µm: the API's unit conversion, here for the stack pieces
@@ -113,7 +119,10 @@ def lossless_request(structure: dict) -> dict:
     return out
 
 
-def _region_keys(problem: Problem2D, r, losses: dict[str, DielectricLoss]) -> list[str | None]:
+def _region_keys(problem: Problem2D, r, losses: dict[str, DielectricLoss], copper: CopperFaces | None = None
+                 ) -> list[str | None]:
+    """The material of each region; ``copper``: the section has its copper faces moved, and its boundaries lie at
+    `CopperFaces.height`."""
     regions = []
     for d in problem.dielectrics:
         if d.overlay:
@@ -123,20 +132,37 @@ def _region_keys(problem: Problem2D, r, losses: dict[str, DielectricLoss]) -> li
         else:
             raise UnsupportedStructureError("a lossy call needs the cross-section's dielectrics as horizontal slabs (or "
                                             "the mask's coating); this cross-section has another region shape")
-    pieces = [(a * _UM, b * _UM, k) for a, b, k in stack_pieces(r)]
+    at = (lambda y: y) if copper is None else (lambda y: y if math.isinf(y) and copper.top is None else copper.height(y))
+    pieces = [(at(a) * _UM, at(b) * _UM, k) for a, b, k in stack_pieces(r)]
     return region_keys(regions, pieces, r.mask_id, losses, 1e-9 * problem.length_scale)
 
 
-def region_tan(problem: Problem2D, r, losses: dict[str, DielectricLoss], f_hz: float) -> np.ndarray:
+def region_tan(problem: Problem2D, r, losses: dict[str, DielectricLoss], f_hz: float, copper: CopperFaces | None = None
+               ) -> np.ndarray:
     """tan δ of every region of ``problem`` at ``f_hz`` (`geometry.loss.region_keys` on the builder's slabs)."""
-    return np.array([0.0 if k is None else losses[k].at(f_hz)[1] for k in _region_keys(problem, r, losses)])
+    return np.array([0.0 if k is None else losses[k].at(f_hz)[1] for k in _region_keys(problem, r, losses, copper)])
 
 
-def problem_at(problem: Problem2D, r, losses: dict[str, DielectricLoss], f_hz: float) -> tuple[Problem2D, np.ndarray]:
+def problem_at(problem: Problem2D, r, losses: dict[str, DielectricLoss], f_hz: float, copper: CopperFaces | None = None
+               ) -> tuple[Problem2D, np.ndarray]:
     """``problem`` with each lossy region's εr replaced by ε′(f), and the regions' tan δ(f)."""
-    keys = _region_keys(problem, r, losses)
+    keys = _region_keys(problem, r, losses, copper)
     diel = tuple(d if k is None else replace(d, er=losses[k].at(f_hz)[0]) for d, k in zip(problem.dielectrics, keys))
     return replace(problem, dielectrics=diel), np.array([0.0 if k is None else losses[k].at(f_hz)[1] for k in keys])
+
+
+def _layers(problem: Problem2D, r, losses: dict[str, DielectricLoss], f_hz: float, copper: CopperFaces | None = None) -> list:
+    """What the section consists of at ``f_hz``: its slabs from bottom to top as [y0, y1, εr, tan δ], neighbours of one
+    material joined (between them there is no boundary), then the mask's regions."""
+    at, tan = problem_at(problem, r, losses, f_hz, copper)
+    found = list(zip(at.dielectrics, tan.tolist()))
+    out: list = []
+    for d, t in sorted((x for x in found if not x[0].overlay), key=lambda x: x[0].shape.y0):
+        if out and out[-1][2:] == [d.er, t]:
+            out[-1][1] = d.shape.y1
+        else:
+            out.append([d.shape.y0, d.shape.y1, d.er, t])
+    return [*out, *((d.shape, d.er, t) for d, t in found if d.overlay)]
 
 
 def _combine(kinds: tuple[str, ...], vals: dict[str, tuple], general: bool = False) -> dict:
@@ -204,27 +230,27 @@ def _rel(pt) -> dict | None:
     return pt.rel
 
 
-def constant_values(solved, r, losses, order: int, general: bool = False) -> dict:
+def constant_values(solved, r, losses, order: int, general: bool = False, copper: CopperFaces | None = None) -> dict:
     """Every material constant: C, C0 as the analysis reports them, G/ω once per part (frequency-independent)."""
     vals = {}
     for kind, pt in solved.parts:
-        g = bracketed_loss(pt.run.mesh, pt.problem, order, region_tan(pt.problem, r, losses, 0.0))["g"]
+        g = bracketed_loss(pt.run.mesh, pt.problem, order, region_tan(pt.problem, r, losses, 0.0, copper))["g"]
         vals[kind] = (pt.c, pt.c0, g, _rel(pt))
     own = _combine(tuple(k for k, _ in solved.parts), vals, general)
     _check_against_lossless(own, solved)
     return own
 
 
-def _evaluate(mesh, problem: Problem2D, r, losses, order: int, s: AdaptSettings, f: float):
+def _evaluate(mesh, problem: Problem2D, r, losses, order: int, s: AdaptSettings, f: float, copper: CopperFaces | None):
     """One part at one frequency on a fixed mesh: the bracketed level at ε′(f) and G/ω with ε″(f)."""
-    pf, tan = problem_at(problem, r, losses, f)
-    lvl = evaluate_fixed(mesh, pf, s, lambda m: dirichlet_wall_capacitances(m, pf, order))
+    pf, tan = problem_at(problem, r, losses, f, copper)
+    lvl = evaluate_fixed(mesh, pf, s, WallBracket(pf, order))
     g = bracketed_loss(mesh, pf, order, tan)["g"]
     return lvl, g, pf
 
 
-def dependent_values(solved, r, losses, order: int, s: AdaptSettings, freqs, general: bool = False
-                     ) -> tuple[list[dict], list[str], list[bool]]:
+def dependent_values(solved, r, losses, order: int, s: AdaptSettings, freqs, general: bool = False,
+                     copper: CopperFaces | None = None) -> tuple[list[dict], list[str], list[bool]]:
     """A frequency-dependent model: per point and part, the level at ε′(f) on the common mesh. If any point's
     estimate misses err_tol, the part's adaptive loop continues once from its mesh on the worst point's problem, and
     every point is evaluated again on that final mesh; a point still above err_tol is not converged (warning)."""
@@ -235,16 +261,16 @@ def dependent_values(solved, r, losses, order: int, s: AdaptSettings, freqs, gen
     converged = [True] * len(freqs)
     for kind, pt in solved.parts:
         mesh = pt.run.mesh
-        evals = [_evaluate(mesh, pt.problem, r, losses, order, s, f) for f in freqs]
+        evals = [_evaluate(mesh, pt.problem, r, losses, order, s, f, copper) for f in freqs]
         first[kind] = (evals[0][0].c_reported, evals[0][0].c0_reported, evals[0][1], None)
         worst = max(range(len(freqs)), key=lambda i: _gate(evals[i][0].est))
         if s.err_tol is not None and _gate(evals[worst][0].est) > s.err_tol:
             pf = evals[worst][2]
             run = adapt(pf, MeshSettings(1.0, 1.0, 1.0), s, mesh=mesh,  # initial settings unused: starts from ``mesh``
-                        bracket=lambda m, pf=pf: dirichlet_wall_capacitances(m, pf, order))
+                        bracket=WallBracket(pf, order))
             warnings.extend(f"points' common mesh ({kind}): {w}" for w in run.warnings)
             mesh = run.mesh
-            evals = [_evaluate(mesh, pt.problem, r, losses, order, s, f) for f in freqs]
+            evals = [_evaluate(mesh, pt.problem, r, losses, order, s, f, copper) for f in freqs]
             missed = [i for i, e in enumerate(evals) if _gate(e[0].est) > s.err_tol]
             for i in missed:
                 converged[i] = False
@@ -323,17 +349,39 @@ def conductor_part(stackup: dict, structure: dict, st, r, settings: dict | None 
     if rough and one_mesh:
         raise InvalidInputError("settings.one_mesh", "applies to a line with smooth conductors; a rough line is solved on "
                                 "its band meshes")
-    if rough:
-        from cuzo.roughness import rough_conductor
-        out = rough_conductor(stackup, structure, rough, max_nodes=budget.get("max_nodes"), time_s=limit[1],
-                              width_check=width_check, check=bool((settings or {}).get("roughness_check", False)))
-    else:
-        out = analyze_conductor(stackup, structure, axis="F-2", estimator="E-C", level=0,
-                                max_nodes=budget.get("max_nodes"), time_s=limit[1], width_check=width_check,
-                                **({"one_mesh": True} if one_mesh else {}))
+    try:
+        if rough:
+            from cuzo.roughness import rough_conductor
+            out = rough_conductor(stackup, structure, rough, max_nodes=budget.get("max_nodes"), time_s=limit[1],
+                                  width_check=width_check, check=bool((settings or {}).get("roughness_check", False)))
+        else:
+            out = analyze_conductor(stackup, structure, axis="F-2", estimator="E-C", level=0,
+                                    max_nodes=budget.get("max_nodes"), time_s=limit[1], width_check=width_check,
+                                    **({"one_mesh": True} if one_mesh else {}))
+    except InvalidInputError as exc:
+        if exc.path != "settings.budget.max_nodes" or budget.get("max_nodes") is not None:
+            raise
+        raise _node_cause(stackup, structure, exc) from exc
+    far = extreme_conductivity(stackup)
+    if far is not None and not all(math.isfinite(m[k]) for pt in out["points"] for m in pt["modes"].values()
+                                   for k in ("R", "L") if m[k] is not None):
+        raise InvalidInputError(far[0], f"{far[1]:g} S/m is outside the range R and L can be solved for (copper: 5.8e7 S/m)")
     if r.family == "gcpw":  # coplanar grounds: the ground-width mark's sentence too
         return out, CONDUCTOR_MQS_GCPW if width_check else CONDUCTOR_MQS_GCPW_NO_WIDTH, [*out["warnings"], *extra]
     return out, CONDUCTOR_MQS if width_check else CONDUCTOR_MQS_NO_WIDTH, [*out["warnings"], *extra]
+
+
+def _node_cause(stackup: dict, structure: dict, exc: InvalidInputError) -> InvalidInputError:
+    """The conductor mesh's node-limit error of a call that set no limit, on the field that causes it: a conductivity far
+    from a metal's (skin depth), else a length `NODE_FAR` from the others; ``exc`` itself when none stands out."""
+    far = extreme_conductivity(stackup)
+    if far is not None:
+        return InvalidInputError(far[0], f"{far[1]:g} S/m: {exc.reason}")
+    f = farthest_length(stackup, structure)
+    if f is None or f.ratio < NODE_FAR:
+        return exc
+    return InvalidInputError(f.path, f"{f.value:g} um beside the section's other lengths (about {f.typical:.3g} um): {exc.reason}; "
+                                     "settings.budget.max_nodes sets a higher limit")
 
 
 def refuse_zero_thickness(stackup: dict, st, r) -> None:
@@ -348,15 +396,20 @@ def refuse_zero_thickness(stackup: dict, st, r) -> None:
         check_thickness(stackup, ids)
 
 
-def roughness_part(stackup: dict, st, r, planes: list[dict]) -> tuple[dict, dict] | None:
+def roughness_part(stackup: dict, st, r, planes: list[dict]) -> tuple[dict, dict, CopperFaces] | None:
     """Conductor roughness: None when no face of the line's copper is rough. Otherwise the inputs are validated
     (`InvalidInputError` with the field path: `roughness.parse`, and a level that would leave a conductor dimension
-    ≤ 0 at DC, `roughness.dc_areas`) and `loss_model.roughness`'s record is returned with the rough faces
-    (`roughness.parse`'s). Called before the lossless analysis, so an invalid input costs no solve."""
+    ≤ 0 at DC, `roughness.dc_areas`, or where C and G are taken, `roughness.electrical_faces`) and `loss_model.roughness`'s
+    record is returned with the rough faces (`roughness.parse`'s) and the copper faces that C and G are solved with. Called before the lossless analysis, so an invalid input costs no solve."""
     from cuzo import roughness as rg
+    from cuzo import roughness_general as rgen
+    from cuzo.conductor_loss import conductor_layers
     from cuzo.geometry.conductor import FAMILIES
+    from cuzo.geometry.loss import general_line as is_general
+    from cuzo.roughness_1d import too_deep
 
-    ids = (st.signal_layer, *r.plane_ids)
+    second = st.broadside_layer if r.family == "broadside_sl" else None
+    ids = (st.signal_layer, *conductor_layers(st, r))
     if not rg.given(stackup, ids):
         return None
     raw = {d.get("id"): d for d in stackup.get("layers", []) if isinstance(d, dict)}
@@ -368,17 +421,63 @@ def roughness_part(stackup: dict, st, r, planes: list[dict]) -> tuple[dict, dict
         conductor = "conductor loss needs a finite coplanar ground width"
     else:
         conductor = True
-    faces, ignored = rg.parse(stackup, st.signal_layer, r.plane_ids, conductor)
+    faces, ignored = rg.parse(stackup, st.signal_layer, r.plane_ids, conductor, second)
     if not faces:
         return None
-    from cuzo.geometry.loss import general_line as is_general
-    if is_general(r):
-        raise UnsupportedStructureError("conductor roughness of a line of several different traces is not supported yet")
     path_of = {d.get("id"): f"stackup.layers[{k}].roughness" for k, d in enumerate(stackup["layers"])
                if isinstance(d, dict)}
-    areas = rg.dc_areas(faces, r.t, r.w, r.w_top, r.s, planes, path_of,
-                        grounds=(r.g, r.w_gnd) if r.family == "gcpw" else None)
-    return rg.record(faces, ignored, areas), faces
+    f_max = max(st.frequencies_hz)
+    for f in faces.values():
+        sigma = raw[f.layer].get("conductivity")
+        if sigma and too_deep(f_max, f.rq_um * _UM, sigma):
+            raise InvalidInputError(path_of[f.layer], rg.RQ_TOO_LARGE.format(rq=f.rq_um, f=f_max))
+    areas = (rgen.dc_areas(faces, r, planes, path_of, st.signal_layer, r.plane_ids, second) if is_general(r) else
+             rg.dc_areas(faces, r.t, r.w, r.w_top, r.s, planes, path_of,
+                         grounds=(r.g, r.w_gnd) if r.family == "gcpw" else None))
+    at = {k: rg.electrical_um(f, float(raw[f.layer]["conductivity"])) for k, f in faces.items()}
+    copper = rg.electrical_faces(faces, at, r, planes, path_of, st.signal_layer, second)
+    return rg.record(faces, ignored, areas, at), faces, copper
+
+
+# ------------------------------------------------------------------------------------- a narrow return plane (`plane_width`)
+def _widened(rel: dict | None, change: dict[str, float]) -> dict | None:
+    """(ρ, ρ0) per excitation with the change of C and C0 by a narrow return plane added to both."""
+    return None if rel is None else {k: tuple(None if x is None else x + change[k] for x in v) for k, v in rel.items()}
+
+
+def widened_values(mv: dict, change: dict[str, float]) -> dict:
+    """One point's values (`_combine`) with that change in their relative estimates; the values stay."""
+    if mv.get("general"):
+        return {**mv, "rel": _widened(mv["rel"], change), "widened": True}
+    of = {k: change["line" if k == "single" else k] for k in mv["modes"]}
+    return {**mv, "modes": {k: (*v[:3], *(None if x is None else x + of[k] for x in v[3:])) for k, v in mv["modes"].items()}}
+
+
+def widened_quality(quality: dict, solved, change: dict[str, float], err_tol: float) -> dict[str, bool]:
+    """Writes that change into the estimates of ``quality`` (the lossless analysis' copy) and into its converged flags by the
+    analysis' own rule, est(Z0) ≤ ``err_tol`` per excitation; returns whether each excitation meets it."""
+    (kind, first), *others = solved.parts
+    rel = ({"odd": first.rel["line"], "even": others[0][1].rel["line"]} if others else first.rel)
+    rel = _widened(rel, change)
+    met = {k: 0.5 * (r + r0) <= err_tol for k, (r, r0) in rel.items()}
+    c, c0 = (sum(getattr(pt, x) for _, pt in solved.parts) for x in ("c", "c0"))
+    if "est_error_matrices" in quality:
+        est = general_line(c, c0, rel)[1]
+        quality.update(est_error_matrices=est["matrices"], est_error_skew=est["skew"])
+        by_output = est["by_output"]
+    else:
+        by_output = _estimates(rel)
+        if quality.get("est_error_mutual") is not None:
+            o = solved.result["outputs"]
+            quality["est_error_mutual"] = mutual_estimate(np.array(o["c_matrix"]), np.linalg.inv(np.array(o["l_matrix"])),
+                                                          rel["odd"], rel["even"])
+    quality["est_error_by_output"] = by_output = {k: None if v is None else float(v) for k, v in by_output.items()}
+    quality["est_error"] = max(v for v in by_output.values() if v is not None)
+    for key, ok in quality["converged_by_output"].items():
+        own = "odd" if key == "z_diff" or "_odd" in key else "even" if key == "z_comm" or "_even" in key else None
+        own = None if "est_error_matrices" in quality else own  # a general line's outputs hold every excitation
+        quality["converged_by_output"][key] = bool(ok and (all(met.values()) if own is None else met[own]))
+    return met
 
 
 def _smooth_mode(omega: float, cm: dict, c: float, g: float, rho, rho0) -> dict:
@@ -517,10 +616,14 @@ def _abs_est(x, rel) -> np.ndarray | None:
 
 
 def general_point(f: float, mv: dict, pc: dict | None, conductor: bool, vp: dict, losses: dict, ok: bool,
-                  dependent: bool, calibrated: bool = COMPANION_CALIBRATED) -> dict:
+                  dependent: bool, calibrated: bool = COMPANION_CALIBRATED, rough: tuple[dict, dict] | None = None) -> dict:
     """One point of a general line (`extract.lossy_general`): the matrices with their per-entry estimates (C's from the
     whole section's excitation estimates, G's 1.25 × C's, R's and L's the interior solve's `rl_est`; without
-    conductivity L is the lossless one with its estimate), the modes, Zc and a pair's Zdiff and Zcm."""
+    conductivity L is the lossless one with its estimate), the modes, Zc and a pair's Zdiff and Zcm. With ``rough``
+    (the drawn section's ``mv`` and ``vp``) also "smooth", the drawn section's values as a call without roughness gives them, the flags "roughness" (true where
+    any excitation has it), "interp_check" and "corner" (the largest over the excitations); each mode's α beyond its
+    dielectric part is then divided between conductor and roughness by the copper loss of the mode's own currents
+    (`extract.lossy_general.roughness_shares`)."""
     omega = 2.0 * math.pi * f
     if dependent:  # ε′(f): this point's C and its estimates
         c, c0 = mv["c"], mv["c0"]
@@ -530,6 +633,9 @@ def general_point(f: float, mv: dict, pc: dict | None, conductor: bool, vp: dict
         o, q = vp["outputs"], vp["quality"]
         c_m, l_lossless = o["c_matrix"], o["l_matrix"]
         est_c, est_l0 = q["est_error_matrices"]["c_matrix"], q["est_error_matrices"]["l_matrix"]
+        if mv.get("widened"):
+            own = general_line(mv["c"], mv["c0"], mv["rel"])[1]["matrices"]
+            est_c, est_l0 = own["c_matrix"], own["l_matrix"]
     g_m = (omega * mv["g"]).tolist()
     est_g = [[None if e is None else 1.25 * e for e in row] for row in est_c]
     point = {"f_hz": f, "r_matrix": None, "l_matrix": l_lossless, "g_matrix": g_m, "c_matrix": c_m}
@@ -561,12 +667,19 @@ def general_point(f: float, mv: dict, pc: dict | None, conductor: bool, vp: dict
         modes = lines["modes"]
         a_d = dielectric_alpha(np.asarray(point["l_matrix"]), np.asarray(g_m), np.asarray(c_m), f)
         budget = [(a_d[k], m["alpha_np_per_m"]) for k, m in enumerate(modes)]
-    for m, b in zip(modes, budget):
+    smooth = None
+    if rough and pc is not None:
+        smooth = general_point(f, rough[0], pc["smooth"], conductor, rough[1], losses, ok, dependent, calibrated)
+    shares = [0.0] * n
+    if smooth is not None and f > 0.0:
+        shares = roughness_shares(point["r_matrix"], smooth["r_matrix"], point["l_matrix"], np.asarray(g_m), np.asarray(c_m), f)
+    for m, b, share in zip(modes, budget, shares):
         if b is None:
             np_ = {k: None for k in (*BUDGET_ORDER, "total")}
         else:
             a_d, a = b
-            np_ = {"dielectric": a_d, "conductor": a - a_d if conductor else 0.0, "roughness": 0.0, "total": a}
+            rough_part = share * (a - a_d) if share else 0.0
+            np_ = {"dielectric": a_d, "conductor": a - a_d - rough_part if conductor else 0.0, "roughness": rough_part, "total": a}
         m["loss_budget"] = {**{f"{k}_np_per_m": v for k, v in np_.items()},
                             **{f"{k}_db_per_m": None if v is None else v * DB_PER_NP for k, v in np_.items()}}
     point.update({"modes": modes, "zc_matrix": lines["zc_matrix"], "z_diff": lines["z_diff"], "z_comm": lines["z_comm"],
@@ -576,7 +689,26 @@ def general_point(f: float, mv: dict, pc: dict | None, conductor: bool, vp: dict
                   "converged": ok, "band_checked": None})
     if conductor:
         point.update(width_checked=None if pc is None else False, rl_est=rl_est, rl_trunc=rl_trunc)
+    if rough:
+        point.update(_general_rough(pc, smooth))
     return point
+
+
+SMOOTH_KEYS = ("r_matrix", "l_matrix", "modes", "zc_matrix", "z_diff", "z_comm", "est", "rl_est")
+
+
+def _general_rough(pc: dict | None, smooth: dict | None) -> dict:
+    """A rough general line's extra fields at one point (`general_point`); null at a point not computed."""
+    if pc is None or smooth is None:
+        return {"smooth": None, "roughness": None, "interp_check": None, "corner": None}
+    q = list(pc["modes"].values())
+    checks = [m["interp_check"] for m in q]
+    corners = [m["corner"] for m in q]
+    return {"smooth": {k: smooth[k] for k in SMOOTH_KEYS},
+            "roughness": {**pc["flags"], "corner_low": any(m["corner_low"] for m in q)},
+            "interp_check": None if None in checks else {x: max(c[x] for c in checks) for x in ("r", "l")},
+            "corner": None if None in corners else {"s": corners[0]["s"],
+                                                    "correction_rel": max(c["correction_rel"] for c in corners)}}
 
 
 def _l_matrix(c0: np.ndarray) -> list:
@@ -620,21 +752,47 @@ def analyze_lossy(stackup: dict, structure: dict, settings: dict | None = None, 
     p = preset(v0["settings"])
     order = p.order
     freqs = list(st.frequencies_hz)
-    extra_warnings: list[str] = []
-    points_converged = [bool(vp["quality"]["converged"])] * len(freqs)
-    if any(m.frequency_dependent for m in losses.values()):
+    dependent = any(m.frequency_dependent for m in losses.values())
+    if dependent:
         b = v0["settings"]["budget"]
         s = AdaptSettings(order=order, estimator="residual", strategy="bisect", theta=p.theta, safety=p.safety,
                           err_tol=p.err_tol * _err_tol_scale, param_tol=p.param_tol * _err_tol_scale,
                           max_nodes=b["max_nodes"], max_iterations=b["max_iterations"], time_s=b["time_s"],
                           reserve_solves=1.0)
-        per_point, extra_warnings, conv = dependent_values(solved, r, losses, order, s, freqs, general)
-        points_converged = [a and b for a, b in zip(points_converged, conv)]
-    else:
-        per_point = [constant_values(solved, r, losses, order, general)] * len(freqs)
+
+    def values(result: dict, solved, copper: CopperFaces | None = None) -> tuple[list[dict], list[str], list[bool]]:
+        """C, C0 and G/ω at every point from one analysis, its warnings, and whether each point converged."""
+        ok = bool(result["quality"]["converged"])
+        if not dependent:
+            return [constant_values(solved, r, losses, order, general, copper)] * len(freqs), [], [ok] * len(freqs)
+        found, warned, conv = dependent_values(solved, r, losses, order, s, freqs, general, copper)
+        return found, warned, [ok and c for c in conv]
+
+    per_point, extra_warnings, points_converged = values(vp, solved)
     limit = conductor_limit(settings, _now() - t_call)
     cond, conductor_note, cond_warnings = conductor_part(stackup, structure, st, r, settings, limit,
                                                          rough[1] if rough else None)
+    drawn, vd = per_point, vp  # the drawn section's: the smooth values, and the points' own without roughness
+    if rough and (rough[2].moved or any(  # a copper face or a boundary between two materials lies elsewhere than drawn
+            _layers(place(pt.problem, pt.problem, rough[2], _UM), r, losses, f, rough[2]) != _layers(pt.problem, r, losses, f)
+            for _, pt in solved.parts for f in freqs)):
+        found: list = []
+        vp = analyze(stackup, lossless_request(structure), settings, _sink=found, _split=groups, _hash_stackup=given,
+                     _copper=rough[2])
+        per_point, warned, conv = values(vp, found[-1], rough[2])
+        extra_warnings.extend(f"C and G with the rough faces' charge at the peaks: {w}" for w in [*vp["quality"]["warnings"], *warned])
+        points_converged = [a and b for a, b in zip(points_converged, conv)]
+    names, weights = (("line",), np.eye(1)) if not v0["coupled"] else excitations(len(per_point[0]["c0"]))
+    narrow = width_change(stackup, structure, r, planes, drawn[0]["c0"], names, weights,
+                          (v0["settings"]["budget"].get("max_nodes") or NODE_CEILING),
+                          conductor_limit(settings, _now() - t_call)[0] != "not_started")
+    quality = copy.deepcopy(v0["quality"])
+    if narrow is not None:  # a return plane narrower than the default rule's: C, C0 and G are a wide plane's
+        per_point, drawn = ([widened_values(mv, narrow[0]) for mv in x] for x in (per_point, drawn))
+        met = widened_quality(quality, sink[-1], narrow[0], p.err_tol)
+        quality["return_plane_width"] = narrow[1]
+        points_converged = [ok and all(met.values()) for ok in points_converged]
+        extra_warnings.append(narrow[2])
     coplanar = cond is not None and r.family == "gcpw"  # the ground-width fields' lines
     calibrated = ONE_MESH_CALIBRATED if cond is not None and cond.get("one_mesh") else COMPANION_CALIBRATED
     if conductor_note == CONDUCTOR_NOT_STARTED:  # not computed at any point
@@ -652,8 +810,8 @@ def analyze_lossy(stackup: dict, structure: dict, settings: dict | None = None, 
         # with conductor loss: this point's R and L (None when the time budget stopped before it)
         pc = None if cond is None or i >= len(cond["points"]) else cond["points"][i]
         if general:
-            points.append(general_point(f, mv, pc, cond is not None, vp, losses, ok,
-                                        any(m.frequency_dependent for m in losses.values()), calibrated))
+            points.append(general_point(f, mv, pc, cond is not None, vp, losses, ok, dependent, calibrated,
+                                        (drawn[i], vd) if rough and cond is not None else None))
             continue
         modes = {}
         for name, (c, c0, g, rho, rho0) in mv["modes"].items():
@@ -676,8 +834,8 @@ def analyze_lossy(stackup: dict, structure: dict, settings: dict | None = None, 
                            "beta_rad_per_m": q["beta_rad_per_m"], "eps_eff": q["eps_eff"], "z": _cx(q["z"]),
                            "est": est}
             if rough and cond is not None:  # additive, with roughness only: the drawn section's values
-                modes[name]["smooth"] = None if pc is None else _smooth_mode(omega, pc["smooth"]["modes"][name], c, g,
-                                                                             rho, rho0)
+                cd, _, gd, *rhos = drawn[i]["modes"][name]
+                modes[name]["smooth"] = None if pc is None else _smooth_mode(omega, pc["smooth"]["modes"][name], cd, gd, *rhos)
                 modes[name]["roughness"] = None if pc is None else dict(pc["flags"], **(
                     {"corner_low": pc["modes"][name]["corner_low"]} if "corner_low" in pc["modes"][name] else {}))
                 modes[name]["interp_check"] = None if pc is None else pc["modes"][name]["interp_check"]
@@ -692,17 +850,17 @@ def analyze_lossy(stackup: dict, structure: dict, settings: dict | None = None, 
                     modes[name]["ground_width_change"] = (None if pc is None else
                                                           pc["modes"][name].get("ground_width_change"))
             # additive, every lossy call: the insertion-loss budget
-            sm = None
+            sm, (cb, _, gb, *_) = None, drawn[i]["modes"][name]  # with roughness the first two parts are the smooth line's
             if cond is not None and pc is not None:
                 if rough:  # the drawn section's R, L and α (`_smooth_mode`'s, bit for bit a call without roughness)
                     s_m = pc["smooth"]["modes"][name]
                     sm = (s_m["R"], s_m["L"], modes[name]["smooth"]["alpha_np_per_m"])
                 else:  # the call's own R, L and α
                     sm = (pc["modes"][name]["R"], l_pul, q["alpha_np_per_m"])
-            modes[name]["loss_budget"] = budget_parts(omega, q["alpha_np_per_m"], c, omega * g, sm, cond is not None,
+            modes[name]["loss_budget"] = budget_parts(omega, q["alpha_np_per_m"], cb, omega * gb, sm, cond is not None,
                                                       bool(rough))
         pair = "odd" in modes
-        if any(m.frequency_dependent for m in losses.values()):
+        if dependent:
             c_m, l_m = mv["c"].tolist(), _l_matrix(mv["c0"])
         else:  # as the analysis reports them, bit for bit
             o = vp["outputs"]
@@ -738,7 +896,6 @@ def analyze_lossy(stackup: dict, structure: dict, settings: dict | None = None, 
             else:
                 er, el = matrix_estimates(pc["modes"])
                 points[-1]["rl_est"] = {"r": er, "l": el, "calibrated": calibrated}
-    quality = copy.deepcopy(v0["quality"])
     quality["warnings"] = [*quality["warnings"], *loss_warnings,
                            *(f"points' split analysis: {w}" for w in (vp["quality"]["warnings"] if groups else [])),
                            *extra_warnings, *cond_warnings]

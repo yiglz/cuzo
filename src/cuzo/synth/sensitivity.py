@@ -61,6 +61,24 @@ def dlnz_dp(mesh: Mesh, problem: Problem2D, moved: Callable[[float], Mesh], dv: 
     return -0.5 * (dc / c + dc0 / c0)
 
 
+def dc_dp(mesh: Mesh, problem: Problem2D, ends: list[tuple[Mesh, Problem2D]], dv: float,
+          order: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """(C, C0, dC/dp, dC0/dp), the matrices over the signal nets on ``mesh``, midpoints of the two wall solves. ``ends``: the
+    mesh and the problem at p + ``dv`` and p − ``dv``, of the same topology; each problem brings its own εr."""
+    tables = [np.array([d.er for d in q.dielectrics]) for q in (problem, ends[0][1], ends[1][1])]
+    out = [0.0, 0.0, 0.0, 0.0]
+    for walls in (False, True):
+        ms = [grounded_walls(m, problem.walls) if walls else m for m in (mesh, ends[0][0], ends[1][0])]
+        spaces = [function_space(m, order) for m in ms]
+        for i, vacuum in enumerate((False, True)):
+            k, kp, km = (stiffness_matrix(sp, epsilon_0 * (np.ones_like(tab) if vacuum else tab)[m.region])
+                         for sp, m, tab in zip(spaces, ms, tables))
+            _, phi = unit_potentials(k, spaces[0].dirichlet)
+            out[i] = out[i] + 0.5 * (phi.T @ (k @ phi))
+            out[i + 2] = out[i + 2] + 0.5 * (phi.T @ ((kp - km) @ phi)) / (2 * dv)
+    return tuple(out)
+
+
 def dlnz_der(mesh: Mesh, problem: Problem2D, moved_regions: np.ndarray, order: int) -> float:
     """d ln Z / dp for a parameter that adds 1 to the εr of the dielectrics flagged in ``moved_regions`` (one flag
     per ``problem.dielectrics`` entry), on ``mesh``; per unit εr."""

@@ -8,7 +8,7 @@ the calls take it as an argument; nothing is kept between calls:
 
 A lossy `analyze()` call's dielectric slab `material`, or a copper layer's `fill` material, then names a construction of
 the record instead of giving `er`, `er_freq`, `df` and `df_freq`:
-``"material": {"library": {"product": "EX-1", "construction": "core 0.1 mm"}}``. The reference is resolved at one point,
+``"material": {"library": {"product": "EX-1", "construction": "core 0.2 mm"}}``. The reference is resolved at one point,
 before anything else reads the stackup (`resolve`): `er` = the construction's Dk printed at 10 GHz, `er_freq` = 10 GHz,
 `df` = its Df printed at 10 GHz, `df_freq` = 10 GHz; the numbers are the record's, bit for bit. From there the call is
 the same call as with those numbers typed in. `model` and `name` stay the user's. The result carries the construction's
@@ -19,8 +19,8 @@ printed fields and its document, and `input_hash` covers both.
     {"version": "laminates-v1",
      "documents": {"ex": {"maker": "Example Laminates", "title": "EX-1 tables", "revision": "A",
                           "date_printed": "January 2026"}},
-     "products": {"EX-1": {"constructions": {"core 0.1 mm": {
-       "kind": "core", "document": "ex", "printed": {"thickness": "0.1 mm"},
+     "products": {"EX-1": {"constructions": {"core 0.2 mm": {
+       "kind": "core", "document": "ex", "printed": {"thickness": "0.2 mm"},
        "values": [
          {"parameter": "Dk", "value_printed": "4.20", "value": 4.20, "unit": "1", "f_hz": 1e10,
           "frequency_printed": "10 GHz", "method": "stripline resonator", "place": "page 1"},
@@ -41,7 +41,8 @@ Every text field is a non-empty string; an unknown field is refused.
 - One of `values`: `parameter`, "Dk", "Df", "Dk (process)" or "Dk (design)"; `value_printed`, the printed text, and
   `value`, the number it starts with ("5.00 ± 0.05" is 5.0); `unit`, "1"; `f_hz`, the frequency in Hz, or ``[low, high]``
   for a value printed for a band; `frequency_printed`; `method`, the measurement method as printed; `place`, where in the
-  document. Optional: `document` (the construction's), `construction_text`, `note`.
+  document. Optional: `document` (the construction's), `construction_text`, `note`. Where `frequency_printed` holds
+  numbers with a unit of frequency ("10 GHz", "8 to 40 GHz", "1, 5, 10 GHz"), one of them must be `f_hz`.
 - `er_freq_choice`: for a Dk printed for a band that contains 10 GHz, ``{"f_hz": 1e10, "text": "..."}``. It states that
   10 GHz is a choice inside the band; the result carries the text.
 
@@ -59,6 +60,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import re
 import sys
@@ -83,6 +85,15 @@ SYNTHESIS_REFUSAL = ("synthesis is lossless and does not accept a laminate-libra
                      "material instead")
 NO_RECORD = ("this material names a laminate construction, and the call was given no laminate record; pass one as "
              "laminates=cuzo.laminates.load(path), or give er and df for this material")
+# the frequencies a text names: 10 GHz; 2.5 or 2,5 GHz; 10 000 or 10,000 MHz; 1e10 Hz; a band 8 to 40 GHz; a list 1, 5, 10 GHz
+_UNITS = {"hz": 0, "khz": 3, "mhz": 6, "ghz": 9, "thz": 12}  # powers of ten
+_HZ = r"([kMGTkmgt]?[Hh][Zz])"
+_THOUSANDS = r"\d{1,3}(?:[ ,]\d{3})+(?![\d.])"
+_AMOUNT = rf"(?:{_THOUSANDS}|\d+(?:[.,]\d+)?(?:[eE][+-]?\d+)?)"
+_BAND = re.compile(rf"({_AMOUNT})\s*(?:to|-|–)\s*({_AMOUNT})")
+_AMOUNTS = re.compile(rf"(?<![\d^.])({_AMOUNT}(?:\s*(?:,|;|/|and|&|to|-|–)\s*{_AMOUNT})*)\s*{_HZ}\b")
+_PLUS_MINUS = re.compile(rf"±\s*{_AMOUNT}\s*(?:{_HZ}\b)?")
+_UNIT_TWICE = re.compile(rf"({_AMOUNT})\s*{_HZ}\s*(to|-|–)\s*({_AMOUNT})\s*\2\b")
 _NUMBER = re.compile(r"\s*((?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)")  # the number a printed value starts with
 
 
@@ -247,6 +258,10 @@ def _check_value(v: Any, path: str, document: str) -> None:
             raise InvalidInputError(f"{path}.f_hz", "a band must be [low, high] in Hz")
     else:
         _positive(f, f"{path}.f_hz")
+    read = _frequencies(v["frequency_printed"])
+    if read and not any(_same_frequency(f, x) for x in read):
+        raise InvalidInputError(f"{path}.f_hz", f"{f!r} is not the printed frequency: {v['frequency_printed']!r} reads "
+                                f"{' or '.join(repr(x) for x in read)} Hz")
     x = v["value"]
     if not _is_number(x):
         raise InvalidInputError(f"{path}.value", "must be a number")
@@ -256,6 +271,26 @@ def _check_value(v: Any, path: str, document: str) -> None:
     if float(m.group(1)) != x:
         raise InvalidInputError(f"{path}.value", f"{x!r} is not the printed number: {v['value_printed']!r} starts with "
                                 f"{m.group(1)}")
+
+
+def _frequencies(text: str) -> list[float | list[float]]:
+    """The frequencies (Hz) and bands ([low, high]) that a printed text names; none where no number has a unit of frequency."""
+    def hz(x: str, scale: int) -> float:
+        plain_number = re.sub("[ ,]", "", x) if re.fullmatch(_THOUSANDS, x) else x.replace(",", ".")
+        return float(plain_number) * 10.0 ** scale
+
+    out: list[float | list[float]] = []
+    for m in _AMOUNTS.finditer(_UNIT_TWICE.sub(r"\1 \3 \4 \2", _PLUS_MINUS.sub("", text))):
+        scale = _UNITS[m.group(2).lower()]
+        out += [[hz(a, scale), hz(b, scale)] for a, b in _BAND.findall(m.group(1))]
+        out += [hz(x, scale) for x in re.findall(_AMOUNT, _BAND.sub("", m.group(1)))]
+    return out
+
+
+def _same_frequency(a: float | list[float], b: float | list[float]) -> bool:
+    if isinstance(a, list) or isinstance(b, list):
+        return isinstance(a, list) and isinstance(b, list) and all(map(_same_frequency, a, b))
+    return math.isclose(a, b, rel_tol=1e-9)  # the decimal text's rounding
 
 
 def _materials(stackup: Any) -> list[tuple[str, str, str, dict, dict]]:

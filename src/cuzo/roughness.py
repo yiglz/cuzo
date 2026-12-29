@@ -22,9 +22,11 @@ from __future__ import annotations
 
 import copy
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
+from cuzo import roughness_general as rgen
 from cuzo.errors import InvalidInputError
+from cuzo.geometry.copper_faces import CopperFaces
 
 MODEL = "gradient"
 LEVEL_NAMES = ("mean_surface", "peaks")
@@ -39,6 +41,9 @@ SOURCES = (
     "plane changes only the reactive term",
     "C. L. Holloway, E. F. Kuester, IEEE Trans. MTT 48(10), 1601-1610, 2000, Eqs. 4 and 9: the loss depends on the "
     "imaginary part of the magnetic polarisability only, so the reference plane does not enter it",
+    "IPC-TM-650 2.2.18.1, 1994, section 6.0: the thickness between the tooth tips of the two foils is the electrical one (C and G)",
+    "Simonovich, \"A Tale of Two Data Sheets and How Foil Roughness Affects Dk\", white paper, 2022, Eq. 1: the capacitance of a "
+    "laminate thinner by the foils' roughness heights (C and G)",
 )
 RANGE = ("the one-dimensional surface impedance over [-5Rq, inf), referred to the mean surface; the move "
          "d = (X_s - X_m)/(omega mu0) does not depend on that range once it covers the profile")
@@ -47,15 +52,24 @@ LEVEL_NOTE = ("the level states where the drawn face lies in the profile, in um 
 COST = ("a call with roughness solves the conductor section at three moves of the rough faces and interpolates in "
         "the move")
 # The limits text. Its numbers: 204 graded-profile reference rows, rq 0.3 - 3 um, corner angles 45 - 90 degrees and
-# 0.71 % rms (rounded up from 0.00707) from the calibration of the corner term on those rows; -1.6 to +5.7 %: the
-# product's call against every graded-profile reference read, the held-out ones included (+5.7 % at a held-out pair's
-# 30 um gap).
+# 0.71 % rms (rounded up from 0.00707) from the calibration of the corner term on those rows; `RANGE_PCT`: the product's
+# call against every graded-profile reference read, rounded outward. A reference shapes the profile at a corner by a rule of its
+# own, and R's ranges name it: with every face rough they hold for both rules read with the section at the mean surface, and so for
+# every level, since a call at a level is the mean-surface call on the section moved by it; one rough trace face beside smooth ones is
+# read under the rule whose single faces add up to all of them (1.07 to 1.09 times; the other rule 1.24 to 1.53 times). References
+# that draw the face outside the mean surface and cut the profile at it hold another corner (down to -10.7 %) and are not counted.
+# R's highest and L's lowest: the odd mode of a pair 30 um and 50 um apart.
+RANGE_PCT = {
+    "r": {"every_face_rough": [-2.3, 5.7], "beside_smooth_faces": [-4.7, 0.3]},
+    "l": {"rectangle": [-1.1, 0.9], "sloped_sides": [-5.4, 1.1]},
+}
 LIMITS = ("the gradient model per rough face with a corner correction at every corner where two rough faces meet; the "
           "correction's two constants are calibrated against 204 graded-profile reference solutions on copper (rq 0.3 to "
           "3 um, up to 40 GHz, corner angles 45 to 90 degrees); against those references the resistance agrees within "
-          "0.71 % rms, and against every reference read, the held-out ones included, it lies within -1.6 to +5.7 %; C and "
-          "G are those of the drawn section; the level sets where the drawn face lies in the profile and with it the "
-          "direction of the inductance change")
+          "0.71 % rms; with every face rough it lies within -2.3 to +5.7 % of the references; "
+          "the inductance lies within -1.1 to +0.9 % for rectangles and -5.4 to +1.1 % for sloped sides; C and G are those of "
+          "smooth copper whose rough faces lie at the profile's peaks (electrical_um); the level sets where the drawn face lies "
+          "in the profile and with it the direction of the inductance change")
 CORNER_READ_MAX = 0.13719341864676862  # the corner term's largest relative correction on the reference rows, computed
 # from them; a larger one warns
 
@@ -72,7 +86,7 @@ BAD_POS = "must be a finite number > 0 (um)"
 NO_RQ = "this face is given but has no rms height: give 'rq' (um) here or on the layer, or set the face to null"
 NO_LEVEL = ("'level' is required for a rough face: 'mean_surface', 'peaks' (half of that face's rz) or {\"um\": x} "
             "(the drawn face x um outside the profile's mean surface); it states where the drawn face lies, and it "
-            "changes R and L down to DC")
+            "changes R, L and C down to DC")
 BAD_LEVEL = "must be 'mean_surface', 'peaks' or an object {\"um\": x} with x a finite number >= 0"
 PEAKS_NO_RZ = ("'peaks' needs this face's rz (um, the peak-to-valley height): the level is then rz / 2; there is no "
                "default without it; give 'rz', or the level in um")
@@ -125,32 +139,36 @@ def _level(v, rz: float | None, path: str) -> tuple[str, float]:
     raise InvalidInputError(path, BAD_LEVEL)
 
 
-def _roles(stackup: dict, signal: str, planes: tuple[str, ...]) -> dict[tuple[str, str], str]:
+def _roles(stackup: dict, signal: str, planes: tuple[str, ...], second: str | None = None) -> dict[tuple[str, str], str]:
     """(layer id, stackup side) → the cross-section face it is. The trace's face toward the first reference plane is the
-    cross-section's bottom face; a plane's face toward the signal layer is its facing face."""
+    cross-section's bottom face; a plane's face toward the signal layer is its facing face. ``second``: a broadside
+    pair's second trace layer, its faces as the signal layer's."""
     i_s = _layer_index(stackup, signal)
     toward = "bottom" if _layer_index(stackup, planes[0]) > i_s else "top"
     away = "top" if toward == "bottom" else "bottom"
-    out = {(signal, toward): "trace_bottom", (signal, away): "trace_top", (signal, "sides"): "trace_sides"}
+    out = {}
+    for lid in (signal, *((second,) if second else ())):
+        out.update({(lid, toward): "trace_bottom", (lid, away): "trace_top", (lid, "sides"): "trace_sides"})
     for p in planes:
         out[(p, "top" if _layer_index(stackup, p) > i_s else "bottom")] = "plane_facing"
     return out
 
 
-def parse(stackup: dict, signal: str, planes: tuple[str, ...], conductor: bool | str
+def parse(stackup: dict, signal: str, planes: tuple[str, ...], conductor: bool | str, second: str | None = None
           ) -> tuple[dict[str, FaceRoughness], list[str]]:
     """The rough faces of the line (key "<layer>.<side>") and the faces given but not roughened (a plane's face away
     from the trace), from the signal layer's and the reference planes' `roughness`. ``conductor``:
     True when the call computes conductor loss; False when no conductivity is given; otherwise the reason it is not
-    computed for this line (a self-contained phrase). `InvalidInputError` with the field path."""
-    ids = (signal, *planes)
+    computed for this line (a self-contained phrase). ``second``: a broadside pair's second trace layer.
+    `InvalidInputError` with the field path."""
+    ids = (signal, *((second,) if second else ()), *planes)
     if not given(stackup, ids):
         return {}, []
     if conductor is not True:
         k = next(_layer_index(stackup, i) for i in ids if stackup["layers"][_layer_index(stackup, i)].get("roughness") is not None)
         raise InvalidInputError(f"stackup.layers[{k}].roughness",
                                 NEEDS_CONDUCTOR if conductor is False else NO_CONDUCTOR_LOSS.format(why=conductor))
-    roles = _roles(stackup, signal, planes)
+    roles = _roles(stackup, signal, planes, second)
     faces: dict[str, FaceRoughness] = {}
     ignored: list[str] = []
     for lid in ids:
@@ -164,7 +182,7 @@ def parse(stackup: dict, signal: str, planes: tuple[str, ...], conductor: bool |
         for key in raw:
             if key not in LAYER_FIELDS:
                 raise InvalidInputError(f"{path}.{key}", UNKNOWN_KEY.format(key=key, allowed=", ".join(LAYER_FIELDS)))
-        plane = lid != signal
+        plane = lid in planes
         if plane and raw.get("sides") is not None:
             raise InvalidInputError(f"{path}.sides", PLANE_SIDES)
         model = raw.get("model")
@@ -267,7 +285,48 @@ def dc_areas(faces: dict[str, FaceRoughness], t: float, w: float, w_top: float |
     return out
 
 
-def record(faces: dict[str, FaceRoughness], ignored: list[str], areas: dict) -> dict:
+PEAKS_PER_RQ = 2.28  # the peaks' height above the mean surface over Rq, where no Rz is given: half the median Rz / Rq of five
+# measured foils (4.35 to 5.20; Guo et al. 2014: Rz 8.41, 4.19, 2.29 um at Rq 1.91, 0.92, 0.44; Shlepnev, Nwachukwu 2011:
+# 11.3, 3.1 at 2.6, 0.68)
+E_FACE_HZ = 1e11  # the frequency whose magnetic face the electrical one never lies inside of: the top of the model's range
+
+
+def electrical_um(f: FaceRoughness, sigma: float) -> float:
+    """How far outside a rough face's mean surface its charge is taken to lie (µm), the same at every frequency: the peaks,
+    Rz/2 or `PEAKS_PER_RQ`·Rq, since the thickness between the tooth tips is the electrical one (IPC-TM-650 2.2.18.1, § 6.0;
+    Simonovich, white paper on foil roughness and Dk, 2022, Eq. 1), and at least the profile's magnetic face at 100 GHz:
+    inside of it C would be too small for the inductance, and a wave faster than light in the dielectric."""
+    from cuzo import roughness_1d as r1
+
+    peaks = PEAKS_PER_RQ * f.rq_um if f.rz_um is None else f.rz_um / 2
+    return max(peaks, r1.face_values(E_FACE_HZ, f.rq_um * 1e-6, sigma)[1] * 1e6)
+
+
+def electrical_faces(faces: dict[str, FaceRoughness], at: dict[str, float], r, planes: list[dict], path_of: dict[str, str],
+                     signal: str, second: str | None) -> CopperFaces:
+    """The copper faces that C and G are solved with: each rough face ``at`` its distance outside its mean surface (µm).
+    `InvalidInputError` where two of them would meet."""
+    keys = (*MOVE_KEYS, *(rgen.SECOND_KEYS if second else ()))
+    moves, level = dict.fromkeys(keys, 0.0), dict.fromkeys(keys, 0.0)
+    for key, f in faces.items():
+        k = _move_key(f, r.plane_ids, second)
+        moves[k], level[k] = at[key] - f.level_um, f.level_um
+    line, _, dims = rgen.moved_line(r, planes, moves, signal)
+    rgen.check(dims, path_of, DISPLACED_DIMENSION, at="the capacitance")
+    if r.family == "broadside_sl":  # rectangles
+        line = replace(line, w_top2=line.w2)
+    own, other = ("bottom", "top"), rgen.SECOND_KEYS[:2]
+    traces = [(r.h, r.t, own)]
+    if r.family == "broadside_sl":
+        t2 = r.t if r.t2 is None else r.t2
+        lower, upper = ((r.t, own), (t2, other)) if r.signal_lower else ((t2, other), (r.t, own))
+        traces = [(r.h, *lower), (r.h + lower[0] + r.h_mid, *upper)]
+    flush = tuple(p for y, t, (b, a) in traces for p in ((y, y + level[b]), (y + t, y + t - level[a])))
+    top = None if r.h_top is None else traces[-1][0] + traces[-1][1] + r.h_top
+    return CopperFaces(line, moves["plane_below"], moves["plane_above"], top, flush, any(moves.values()))
+
+
+def record(faces: dict[str, FaceRoughness], ignored: list[str], areas: dict, electrical: dict[str, float]) -> dict:
     """`loss_model.roughness`: the model, its sources, each rough face as resolved, the
     faces given but not roughened, the copper areas at DC, the sections (null until they are solved), the stated limits
     and the cost."""
@@ -275,7 +334,8 @@ def record(faces: dict[str, FaceRoughness], ignored: list[str], areas: dict) -> 
         "model": "gradient: normal height profile; each rough face as a smooth face moved by the profile's surface "
                  "reactance, carrying its surface resistance (the displaced-face form)",
         "sources": list(SOURCES),
-        "faces": {k: {"rq_um": f.rq_um, "rz_um": f.rz_um, "level": f.level, "level_um": f.level_um, "role": f.role}
+        "faces": {k: {"rq_um": f.rq_um, "rz_um": f.rz_um, "level": f.level, "level_um": f.level_um, "role": f.role,
+                      "electrical_um": electrical[k]}
                   for k, f in faces.items()},
         "not_roughened": [{"face": k, "why": "a return plane's face away from the trace is not roughened"} for k in ignored],
         "level_note": LEVEL_NOTE,
@@ -286,6 +346,7 @@ def record(faces: dict[str, FaceRoughness], ignored: list[str], areas: dict) -> 
         "width_check_section": "lowest",
         "cost": COST,
         "limits": LIMITS,
+        "range_against_references_pct": {q: {k: list(v) for k, v in d.items()} for q, d in RANGE_PCT.items()},
     }
 
 
@@ -293,6 +354,7 @@ def record(faces: dict[str, FaceRoughness], ignored: list[str], areas: dict) -> 
 MOVE_KEYS = ("bottom", "top", "sides", "plane_below", "plane_above")  # outward moves (µm): the trace's faces; the facing
 # face of the first reference plane (the one the trace's bottom faces) and of the second (a stripline's other plane)
 CORE6 = ("surface_ms", "sym_sl", "offset_sl")
+RQ_TOO_LARGE = "rq {rq:g} um is too large beside the skin depth at {f:g} Hz; rq is given in um"
 DISPLACED_DIMENSION = ("with the rough faces moved for {at}, the {what} would be {value:g} um (drawn {drawn:g} um): the "
                        "roughness and its level are too large for this cross-section; check 'rq', 'rz' and 'level'")
 STACK_UNSUPPORTED = ("conductor roughness is computed only for a line whose trace has one dielectric layer between it and "
@@ -303,7 +365,7 @@ DISPLACED_MESH = "the conductor-loss mesh of the cross-section with the rough fa
 ROUGH_SECTION_MESH = (
     "roughness: the conductor-loss mesh of the cross-section moved for {f_ghz:.4g} GHz ({moves}) could not be built; its "
     "top / bottom width ratio is {r_moved:.3g} (drawn: {r_drawn:.3g}). The mesher's message: ")
-MESSAGES = (*MESSAGES, DISPLACED_DIMENSION, STACK_UNSUPPORTED, DISPLACED_MESH, ROUGH_SECTION_MESH)
+MESSAGES = (*MESSAGES, DISPLACED_DIMENSION, STACK_UNSUPPORTED, DISPLACED_MESH, ROUGH_SECTION_MESH, rgen.ROUGH_SECTION_MESH)
 
 
 def top_bottom_ratio(stackup: dict, structure: dict) -> float:
@@ -499,7 +561,8 @@ def section_inputs(stackup: dict, structure: dict, moves: dict[str, float], at: 
         raise InvalidInputError(f"stackup.layers[{origin[k]}].roughness", exc.reason) from None
 
 
-def face_inputs(faces: list[dict], plane_ids: tuple[str, ...], rough: dict[str, FaceRoughness]) -> list[dict]:
+def face_inputs(faces: list[dict], plane_ids: tuple[str, ...], rough: dict[str, FaceRoughness],
+                second: str | None = None) -> list[dict]:
     """Per physical face of the drawn section (`conductor_loss.section_faces`, in its order), the input face it is:
     "move", the key of `MOVE_KEYS` that moves it in `displaced_inputs` (the trace's "bottom", "top", "sides";
     "plane_below" for the first reference plane's facing face, "plane_above" for the second's; None for a plane's other
@@ -508,8 +571,10 @@ def face_inputs(faces: list[dict], plane_ids: tuple[str, ...], rough: dict[str, 
     the trace in ``plane_ids``' order (`geometry.conductor.line_section`), so the drawn trace bottom is the face toward the
     first plane, the input's role "trace_bottom", whichever side of the stackup that is (`_roles`). The `ValueError` (the
     drawn plane conductors against ``plane_ids``) is an internal inconsistency only: the section draws one conductor per
-    return plane from the same ``plane_ids``, so no user input reaches it."""
-    by_role = {f.role: k for k, f in rough.items() if f.role.startswith("trace")}
+    return plane from the same ``plane_ids``, so no user input reaches it. ``second``: a broadside pair's second trace
+    layer, drawn as conductor 1; its faces' move keys are "second_bottom", "second_top", "second_sides"."""
+    by_role = {f.role: k for k, f in rough.items() if f.role.startswith("trace") and f.layer != second}
+    by_role2 = {f.role: k for k, f in rough.items() if f.role.startswith("trace") and f.layer == second}
     by_plane = {f.layer: k for k, f in rough.items() if f.role == "plane_facing"}
     plane_quads = sorted({f["quad"] for f in faces if f["cls"].startswith("plane")})
     ground = {"ground_bottom": "bottom", "ground_top": "top", "ground_gap": "sides"}  # a gcpw ground's faces: the signal
@@ -519,7 +584,9 @@ def face_inputs(faces: list[dict], plane_ids: tuple[str, ...], rough: dict[str, 
     out = []
     for f in faces:
         cls = f["cls"]
-        if cls.startswith("trace"):
+        if cls.startswith("trace") and second is not None and f["cond"] == 1:
+            out.append({"move": rgen.SECOND + cls[len("trace_"):], "face": by_role2.get(cls)})
+        elif cls.startswith("trace"):
             out.append({"move": cls[len("trace_"):], "face": by_role.get(cls)})
         elif cls in ground:
             out.append({"move": ground[cls], "face": by_role.get("trace_" + ground[cls])})
@@ -635,12 +702,13 @@ def _rough_words(f: FaceRoughness | None) -> str:
     return "smooth" if f is None else f"rq {f.rq_um:g} um, the drawn face {f.level_um:g} um outside the mean surface"
 
 
-def side_classing(stackup: dict, structure: dict, faces: dict[str, FaceRoughness]) -> list[str]:
+def side_classing(stackup: dict, structure: dict, faces: dict[str, FaceRoughness], section=None) -> list[str]:
     """A warning where a drawn side of the trace is classed as its top or bottom face (`conductor_loss.section_faces`
     classes a face by its inward normal, so a side at 45° or flatter to the base takes the top's or bottom's kind)
-    and the caller gave the sides a roughness other than that face's; none where they are the same."""
+    and the caller gave the sides a roughness other than that face's; none where they are the same. ``section``: the
+    drawn `LineSection` when the caller holds it."""
     from cuzo import conductor_loss as cl
-    ls, _ = cl.prepare(stackup, structure)
+    ls = section or cl.prepare(stackup, structure)[0]
     by_role = {f.role: f for f in faces.values() if f.role.startswith("trace_")}
     out: list[str] = []
     for fc in cl.section_faces(ls.section):
@@ -668,15 +736,15 @@ def corner_rule(faces: dict[str, FaceRoughness], keys: list[str | None]) -> tupl
     return k, faces[k].rq_um, faces[k].layer
 
 
-def corner_pairs(stackup: dict, structure: dict, faces: dict[str, FaceRoughness], plane_ids: tuple[str, ...]
-                 ) -> dict[frozenset, tuple[str, float, str]]:
+def corner_pairs(stackup: dict, structure: dict, faces: dict[str, FaceRoughness], plane_ids: tuple[str, ...],
+                 section=None, second: str | None = None) -> dict[frozenset, tuple[str, float, str]]:
     """The trace corners of the section ``stackup`` / ``structure`` that carry the term: {frozenset of the corner's two face
     indices (`conductor_loss.section_faces` order): `corner_rule`'s value} where both faces are rough. By the faces
-    themselves (`face_inputs`), not by their kinds."""
+    themselves (`face_inputs`), not by their kinds. ``section``: the `LineSection` when the caller holds it."""
     from cuzo import conductor_loss as cl
-    ls, _ = cl.prepare(stackup, structure)
+    ls = section or cl.prepare(stackup, structure)[0]
     fl = cl.section_faces(ls.section)
-    fi = face_inputs(fl, plane_ids, faces)
+    fi = face_inputs(fl, plane_ids, faces, second)
     out = {}
     for c in cl.section_corners(ls.section, fl):
         rule = corner_rule(faces, [fi[i]["face"] for i in c["faces"]])
@@ -717,14 +785,15 @@ def corner_correction(q: dict, corners: list[dict], pairs: dict, ks: dict[str, f
     return corr, area, s_of
 
 
-def corner_record(stackup: dict, structure: dict, faces: dict[str, FaceRoughness], plane_ids: tuple[str, ...]) -> dict:
+def corner_record(stackup: dict, structure: dict, faces: dict[str, FaceRoughness], plane_ids: tuple[str, ...],
+                  section=None, second: str | None = None) -> dict:
     """`loss_model.roughness.corner_term`: the term, its calibrated constants and where it applies, per corner of the drawn
     section."""
     from cuzo import conductor_loss as cl
-    ls, _ = cl.prepare(stackup, structure)
+    ls = section or cl.prepare(stackup, structure)[0]
     fl = cl.section_faces(ls.section)
-    fi = face_inputs(fl, plane_ids, faces)
-    pairs = corner_pairs(stackup, structure, faces, plane_ids)
+    fi = face_inputs(fl, plane_ids, faces, second)
+    pairs = corner_pairs(stackup, structure, faces, plane_ids, ls, second)
     rows = []
     for c in cl.section_corners(ls.section, fl):
         keys = [fi[i]["face"] for i in c["faces"]]
@@ -738,31 +807,33 @@ def corner_record(stackup: dict, structure: dict, faces: dict[str, FaceRoughness
             "fitted": True, "fitted_on": CORNER_FITTED_ON, "corners": rows}
 
 
-def _move_key(f: FaceRoughness, plane_ids: tuple[str, ...]) -> str:
+def _move_key(f: FaceRoughness, plane_ids: tuple[str, ...], second: str | None = None) -> str:
     if f.role.startswith("trace_"):
-        return f.role[len("trace_"):]
+        return (rgen.SECOND if f.layer == second else "") + f.role[len("trace_"):]
     return "plane_below" if f.layer == plane_ids[0] else "plane_above"
 
 
-def face_moves(faces: dict[str, FaceRoughness], plane_ids: tuple[str, ...], sigma: dict[str, float], f_hz: float
-               ) -> tuple[dict[str, float], dict[str, float]]:
+def face_moves(faces: dict[str, FaceRoughness], plane_ids: tuple[str, ...], sigma: dict[str, float], f_hz: float,
+               second: str | None = None) -> tuple[dict[str, float], dict[str, float]]:
     """At ``f_hz``: the moves (µm, keys `MOVE_KEYS`; 0 on a smooth face) d_i − ℓ_i of the rough faces, and each rough face's K
-    (key "<layer>.<side>"), from `roughness_1d.face_values` at its LEVEL (d = 0, K = 1 at DC). ``sigma``: S/m per layer."""
+    (key "<layer>.<side>"), from `roughness_1d.face_values` at its LEVEL (d = 0, K = 1 at DC). ``sigma``: S/m per layer.
+    ``second``: a broadside pair's second trace layer, its moves under the keys `roughness_general.SECOND_KEYS`."""
     from cuzo import roughness_1d as r1
-    moves = {k: 0.0 for k in MOVE_KEYS}
+    moves = {k: 0.0 for k in (*MOVE_KEYS, *(rgen.SECOND_KEYS if second else ()))}
     ks = {}
     for key, f in faces.items():
         k, d = r1.face_values(f_hz, f.rq_um * 1e-6, sigma[f.layer])
-        moves[_move_key(f, plane_ids)] = d * 1e6 - f.level_um
+        moves[_move_key(f, plane_ids, second)] = d * 1e6 - f.level_um
         ks[key] = k
     return moves, ks
 
 
-def _reference(faces: dict[str, FaceRoughness], plane_ids: tuple[str, ...]) -> str:
-    """The parameter's face set: the move key of the largest Rq (the first in `MOVE_KEYS` order on a tie)."""
+def _reference(faces: dict[str, FaceRoughness], plane_ids: tuple[str, ...], second: str | None = None) -> str:
+    """The parameter's face set: the move key of the largest Rq (the first in `MOVE_KEYS` order on a tie, a broadside
+    pair's second trace last)."""
     big = max(f.rq_um for f in faces.values())
-    keys = {_move_key(f, plane_ids) for f in faces.values() if f.rq_um == big}
-    return next(k for k in MOVE_KEYS if k in keys)
+    keys = {_move_key(f, plane_ids, second) for f in faces.values() if f.rq_um == big}
+    return next(k for k in (*MOVE_KEYS, *rgen.SECOND_KEYS) if k in keys)
 
 
 def _midpoint_f(param, f_lo: float, f_hi: float) -> float:
@@ -792,7 +863,7 @@ def _lagrange(xs: list[float], ys: list[float], x: float) -> float:
 
 def rough_conductor(stackup: dict, structure: dict, faces: dict[str, FaceRoughness], *, max_nodes: int | None = None,
                     time_s: float | None = None, width_check: bool = False, check: bool = False,
-                    corner: bool = True, _max_rounds: int | None = None) -> dict:
+                    corner: bool = True, _max_rounds: int | None = None, _whole: bool = False) -> dict:
     """The rough conductor loss: ``faces`` (`parse`) on the drawn line of
     ``stackup`` / ``structure``. Three displaced sections (`displaced_inputs`; the call's lowest point, its highest point and
     the parameter's exact midpoint; one section per point when the call has three or fewer distinct points, or when the
@@ -807,15 +878,18 @@ def rough_conductor(stackup: dict, structure: dict, faces: dict[str, FaceRoughne
     the interpolation, each mode "corner" (None where no corner carries it; else "A", the angle-weighted zone share, "s" per
     corner, "correction_rel" = (R_form_P − R)/R_form_P, interpolated as R) and "corner_low" (`corner_low`, on the drawn
     corners' angles; a warning counts the points marked) and the result "corner_term" (`corner_record`);
-    on by default; ``corner=False`` gives form P alone, without the term."""
+    on by default; ``corner=False`` gives form P alone, without the term. A general line (`geometry.loss.general_line`)
+    goes the same way on its whole section, its displaced sections from `roughness_general.moved_line`, its modes the
+    excitations of `conductor_loss.general_specs`; ``_whole`` (tests) solves a symmetric pair so."""
     import time
 
     from threadpoolctl import threadpool_limits
 
     from cuzo import conductor_loss as cl
     from cuzo.errors import MeshError, mesh_error
+    from cuzo.geometry.conductor import conductivities, general_section
     from cuzo.geometry.families import resolve
-    from cuzo.geometry.loss import return_planes
+    from cuzo.geometry.loss import general_line, return_planes, trace_edges
     from cuzo.geometry.stackup import validate_stackup
     from cuzo.geometry.structure import validate_structure
 
@@ -825,10 +899,15 @@ def rough_conductor(stackup: dict, structure: dict, faces: dict[str, FaceRoughne
     r = resolve(layers, st)
     plane_ids = r.plane_ids
     freqs = list(st.frequencies_hz)
-    sigma = {d["id"]: float(d["conductivity"]) for d in stackup["layers"] if d.get("id") in (st.signal_layer, *plane_ids)}
-    ref = _reference(faces, plane_ids)
-    at = {f: face_moves(faces, plane_ids, sigma, f) for f in freqs}
-    param = lambda f: (at[f] if f in at else face_moves(faces, plane_ids, sigma, f))[0][ref]  # noqa: E731
+    general = _whole or general_line(r)
+    second = st.broadside_layer if r.family == "broadside_sl" else None
+    to_second = (second,) if second else ()
+    copper = (st.signal_layer, *cl.conductor_layers(st, r))
+    sigma = {d["id"]: float(d["conductivity"]) for d in stackup["layers"] if d.get("id") in copper}
+    ref = _reference(faces, plane_ids, second)
+    moves_at = lambda f: face_moves(faces, plane_ids, sigma, f, *to_second)  # noqa: E731
+    at = {f: moves_at(f) for f in freqs}
+    param = lambda f: (at[f] if f in at else moves_at(f))[0][ref]  # noqa: E731
     distinct = sorted(set(freqs))
     pv = [param(f) for f in distinct]
     monotone = all(b > a for a, b in zip(pv, pv[1:]))
@@ -846,20 +925,32 @@ def rough_conductor(stackup: dict, structure: dict, faces: dict[str, FaceRoughne
         lo, mid, hi = (param(f) for f in sec_f)
         a, b = (sec_f[0], sec_f[1]) if mid - lo >= hi - mid else (sec_f[1], sec_f[2])
         sec_f = sorted([*sec_f, _midpoint_f(param, a, b)])
-    warnings.extend(side_classing(stackup, structure, faces))
-    sec_moves = [at[f][0] if f in at else face_moves(faces, plane_ids, sigma, f)[0] for f in sec_f]
+    drawn = cl.prepare(stackup, structure, whole=_whole)[0]
+    warnings.extend(side_classing(stackup, structure, faces, drawn))
+    sec_moves = [at[f][0] if f in at else moves_at(f)[0] for f in sec_f]
     drawn_is_lowest = all(v == 0.0 for v in sec_moves[0].values())
+    line = lambda mv: rgen.moved_line(r, return_planes(st, r, layers), mv, st.signal_layer)  # noqa: E731
 
     def inputs(mv):
-        return (stackup, structure) if all(v == 0.0 for v in mv.values()) else section_inputs(stackup, structure, mv)
+        return (stackup, structure) if general or all(v == 0.0 for v in mv.values()) else section_inputs(stackup, structure, mv)
 
-    pairs_s = [corner_pairs(*inputs(mv), faces, plane_ids) if corner else {} for mv in sec_moves]  # per section, by its faces
+    def section_of(mv):
+        if not general or all(v == 0.0 for v in mv.values()):
+            return cl.prepare(*inputs(mv), whole=_whole)[0]
+        r2, planes2, dims = line(mv)
+        rgen.check(dims, {i: f"stackup.layers[{_layer_index(stackup, i)}].roughness" for i in copper}, DISPLACED_DIMENSION,
+                   at="the section")
+        return general_section(r2, planes2, conductivities(stackup, st.signal_layer, copper[1:]), st.signal_layer, cl._UM)
+
+    sections = [section_of(mv) for mv in sec_moves]
+    pairs_s = [corner_pairs(*inputs(mv), faces, plane_ids, ls, second) if corner else {}
+               for mv, ls in zip(sec_moves, sections)]  # per section, by its faces
     radii_s = [{k: CORNER_ZONE_RQ * (v[1] * 1e-6) for k, v in p.items()} or None for p in pairs_s]
     radii = any(radii_s)
-    gens = [cl.conductor_steps(*inputs(mv), max_nodes=max_nodes, width_check=width_check and j == 0, corner_radii=radii_s[j])
-            for j, mv in enumerate(sec_moves)]
+    gens = [cl.conductor_steps(*inputs(mv), max_nodes=max_nodes, width_check=width_check and j == 0, corner_radii=radii_s[j],
+                               section=sections[j]) for j, mv in enumerate(sec_moves)]
     if not drawn_is_lowest:
-        gens.append(cl.conductor_steps(stackup, structure, max_nodes=max_nodes))
+        gens.append(cl.conductor_steps(stackup, structure, max_nodes=max_nodes, section=drawn))
     results: list = [None] * len(gens)
     rounds = 0
 
@@ -871,8 +962,13 @@ def rough_conductor(stackup: dict, structure: dict, faces: dict[str, FaceRoughne
         except MeshError as exc:
             if j >= len(sec_f) or all(v == 0.0 for v in sec_moves[j].values()):
                 raise
-            raise mesh_error(exc.stage, moved_section_note(stackup, structure, sec_moves[j], sec_f[j])
-                             + exc.gmsh_message) from exc
+            if general:
+                note = rgen.ROUGH_SECTION_MESH.format(
+                    f_ghz=sec_f[j] / 1e9, moves=", ".join(f"{k} {v:+.3g} µm" for k, v in sec_moves[j].items() if v != 0.0),
+                    r_moved=rgen.ratio(line(sec_moves[j])[0]), r_drawn=rgen.ratio(r))
+            else:
+                note = moved_section_note(stackup, structure, sec_moves[j], sec_f[j])
+            raise mesh_error(exc.stage, note + exc.gmsh_message) from exc
 
     with threadpool_limits(limits=1, user_api="blas"):
         live = list(range(len(gens)))
@@ -895,10 +991,7 @@ def rough_conductor(stackup: dict, structure: dict, faces: dict[str, FaceRoughne
     n_done = min(len(s["points"]) for s in results)
     if n_done < len(freqs):
         warnings.append(STOPPED.format(budget=time_s if time_s is not None else 0.0, done=n_done, n=len(freqs)))
-    sec_faces = []
-    for mv in sec_moves:
-        ls, _ = cl.prepare(*inputs(mv))
-        sec_faces.append(face_inputs(cl.section_faces(ls.section), plane_ids, faces))
+    sec_faces = [face_inputs(cl.section_faces(ls.section), plane_ids, faces, second) for ls in sections]
     sec_par = [mv[ref] for mv in sec_moves]
 
     def rd(j: int, k: int, mode: str, ks: dict) -> tuple:
@@ -911,9 +1004,17 @@ def rough_conductor(stackup: dict, structure: dict, faces: dict[str, FaceRoughne
         corr, area, s_of = corner_correction(q, secs[j]["corners"], pairs_s[j], ks, freqs[k], sigma)
         return c0 - CORNER_GAMMA * q["R"] * corr, q["L"], c0, area, s_of
 
-    ct = corner_record(stackup, structure, faces, plane_ids) if corner else None
+    ct = corner_record(stackup, structure, faces, plane_ids, drawn, second) if corner else None
     drawn_angles = [c["angle_deg"] for c in ct["corners"] if not c["vertex"].startswith("ground_")] if ct else []  # the
     # trace's corners only
+
+    def flags(mv: dict, f: float) -> dict:
+        if not general:
+            return flags_at(faces, plane_ids, r, mv, f, sigma[st.signal_layer])
+        each = [sigma[st.signal_layer], sigma[second]] if second else [sigma[st.signal_layer]] * len(trace_edges(r))
+        return {"thin": rgen.thin(faces, line(mv)[2], plane_ids, second, THIN_RQ),
+                "low_band": rgen.low_band(r, each, f, LOW_BAND_T_OVER_DELTA)}
+
     off_mean = any(f.level_um != 0.0 for f in faces.values())
     n_low = 0
     n_beyond = 0
@@ -965,7 +1066,7 @@ def rough_conductor(stackup: dict, structure: dict, faces: dict[str, FaceRoughne
         r_m, l_m = cl.matrices(modes)
         points.append({"f_hz": f, "modes": modes, "r_matrix": r_m, "l_matrix": l_m,
                        "width_checked": secs[0]["points"][k].get("width_checked"),
-                       "flags": flags_at(faces, plane_ids, r, mv, f, sigma[st.signal_layer]),
+                       "flags": flags(mv, f),
                        "smooth": smooth["points"][k]})
     bands = None
     if smooth.get("bands") is not None:

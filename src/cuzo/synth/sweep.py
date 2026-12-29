@@ -8,13 +8,15 @@ that call's, bit for bit. The points run one after another and share nothing. Th
 import itertools
 import logging
 import time
+from collections.abc import Sequence
 
 from cuzo.api import analyze
 from cuzo.errors import InvalidInputError, NativeMeshError
-from cuzo.geometry._fields import check_keys, number, positive, require_dict
+from cuzo.geometry._fields import check_keys, number, plain, positive, require_dict
 from cuzo.geometry.families import resolve
 from cuzo.geometry.stackup import validate_stackup
 from cuzo.geometry.structure import validate_structure
+from cuzo.inputs import completed
 from cuzo.laminates import resolve as resolve_library
 from cuzo.mesh import prepare
 from cuzo.presets import resolve_settings
@@ -27,13 +29,13 @@ NAMES = ("w", "s", *VARIABLES)
 
 
 def sweep(stackup: dict, structure: dict, vary: dict, settings: dict | None = None, *, laminates: dict | None = None,
-          time_s: float | None = None) -> dict:
+          time_s: float | None = None, frequencies_hz: Sequence[float] | None = None) -> dict:
     """Analyse the line at every value of one input, or at every pair of values of two.
 
     ``vary``: one or two of w, s, g, h, h_top, t (µm) and er, each with its list of values, as ``{"h": [80, 100, 120]}``.
     With two, the first one named moves slowest. The value the input holds for a varied quantity is not used.
     ``time_s``: a time budget for the whole sweep (s), read before each point; a point that has started runs to its end
-    under its own ``settings.budget``. The other arguments are `analyze()`'s, for every point.
+    under its own ``settings.budget``. The other arguments are `analyze()`'s, ``frequencies_hz`` included, for every point.
 
     Returns ``{"schema", "vary", "entries", "warnings"}`` with one entry per point, in order: ``values``; ``status``, "done",
     "failed" or "not_run"; ``result``, what `analyze()` returns for that input, else None; ``error``, the ``type`` and
@@ -44,6 +46,8 @@ def sweep(stackup: dict, structure: dict, vary: dict, settings: dict | None = No
     Raises InvalidInputError for ``vary``, ``time_s`` or ``settings``, and where a name has no meaning on this line."""
     prepare()
     start = time.perf_counter()
+    stackup, structure = completed(stackup, structure, frequencies_hz=frequencies_hz)
+    vary, settings = plain(vary), plain(settings)
     check_keys(require_dict(vary, "vary"), "vary", set(), set(NAMES))
     if not 1 <= len(vary) <= 2:
         raise InvalidInputError("vary", f"name one or two of {', '.join(NAMES)}")

@@ -62,23 +62,25 @@ naming the point and the reason, and the final analysis runs at the closest vali
 import logging
 import math
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 
 from scipy.constants import c as C_LIGHT
 from scipy.optimize import brentq, minimize_scalar
 
 from cuzo.adapt.loop import AdaptSettings, evaluate_fixed
-from cuzo.adapt.truncation import dirichlet_wall_capacitances
+from cuzo.adapt.truncation import WallBracket
 from cuzo.api import (Solved, budget_class, half_problem, microstrip_meshing, phase8_family, resolved_si, solve,
                            stripline_meshing)
 from cuzo.errors import InvalidInputError, MeshError, SolverError, TargetUnreachableError, UnsupportedStructureError
-from cuzo.geometry._fields import check_keys, one_of, positive, require_dict
+from cuzo.geometry._fields import check_keys, one_of, plain, positive, python_numbers, require_dict
 from cuzo.geometry.builder import (CoplanarSI, StriplineSI, build_coplanar, build_microstrip, build_stripline,
                                        mirror_symmetric, with_values)
 from cuzo.geometry.families import groove_band, resolve
 from cuzo.geometry.stackup import validate_stackup
 from cuzo.geometry.structure import validate_structure
 from cuzo.hashing import input_hash
+from cuzo.inputs import completed
 from cuzo.laminates import SYNTHESIS_REFUSAL, refuse_reference
 from cuzo.presets import PRESET_VALUES, resolve_settings, with_band_default
 from cuzo.synth import initial_guess as ig
@@ -135,6 +137,8 @@ class Request:
     search_s: float = 5.0  # the product search budget of the input's class (PRODUCT_SEARCH_S)
     budget_class: str = "core-6"  # `api.budget_class`: the class's product analysis budget
     varied: Varied | None = None  # h, h_top, t, g, er: what moves in the input; None for w and s
+    pair: object | None = None  # a pair solved whole (`synth.pairs.PairRequest`); None for a line or a symmetric pair
+    analysis_s: float | None = None  # one analysis of the search, and at product the final one, s; None: the family's product budget
 
     @property
     def unit(self) -> str:
@@ -439,21 +443,26 @@ class _Search:
                          self.req.unit)
             return self.record(x, z, est)
         self._check_time()
+        solved, z, est = self._analysed(x)
+        self.fresh_count += 1
+        self._set_base(x, solved)
+        logger.debug("synthesis: fresh analysis %s = %.6g%s: %s = %.6g Ω", self.req.vary, x, self.req.unit, self.output, z)
+        self.reused[x] = (solved, z, est)
+        return self.record(x, z, est)
+
+    def _analysed(self, x: float) -> tuple[Solved, float, float]:
+        """(analysis, Z, its estimate) at the inner preset; _Unconverged where it did not converge."""
         default = inner_time_s(self.req.phase8, self.req.cpw, self.req.budget_class)  # the family's product budget
         inner = default * self.inner_scale  # × k; k = 1.0 leaves it exact
         solved = solve(*self.inputs(x),
                        {"preset": INNER_PRESET, "budget": {**self.budget, "time_s": min(inner, self.remaining())}},
                        odd_only=self.req.name != "z0")  # Zdiff, Zodd: the odd half alone
-        self.fresh_count += 1
-        q = solved.result["quality"]
-        if not q["converged"]:  # never a data point, bracket point or range end
-            raise _Unconverged(x, "; ".join(q["warnings"]) or "not converged")
-        self._set_base(x, solved)  # full-domain runs are not morphed
         r = solved.result
-        z, est = r["outputs"][self.output], r["quality"]["est_error_by_output"][self.output]
-        logger.debug("synthesis: fresh analysis %s = %.6g%s: %s = %.6g Ω", self.req.vary, x, self.req.unit, self.output, z)
-        self.reused[x] = (solved, z, est)
-        return self.record(x, z, est)
+        q = r["quality"]
+        if not q["converged"]:  # never a data point, bracket point or range end
+            self.fresh_count += 1
+            raise _Unconverged(x, "; ".join(q["warnings"]) or "not converged")
+        return solved, r["outputs"][self.output], q["est_error_by_output"][self.output]
 
     def _set_base(self, x: float, solved: Solved) -> None:
         kind, part = solved.parts[0]
@@ -493,7 +502,7 @@ class _Search:
         p = PRESET_VALUES[INNER_PRESET]
         s = AdaptSettings(order=p.order, estimator="residual", strategy="bisect", theta=p.theta, safety=p.safety,
                           err_tol=p.err_tol, param_tol=p.param_tol)
-        lvl = evaluate_fixed(m.mesh, problem1, s, lambda mesh: dirichlet_wall_capacitances(mesh, problem1, p.order))
+        lvl = evaluate_fixed(m.mesh, problem1, s, WallBracket(problem1, p.order))
         est = lvl.est["z0"]  # the half has one signal net: Z0 of the line half, Zodd of the odd half
         if est > p.err_tol:
             logger.info("synthesis: estimate %.2e on the moved mesh exceeds err_tol %.1e; fresh analysis", est, p.err_tol)
@@ -555,10 +564,10 @@ def _same_regions(p0, p1, er_varies: bool) -> bool:
     return all(a.er == b.er for a, b in zip(p0.dielectrics, p1.dielectrics))
 
 
-def inner_time_s(phase8: bool, cpw: bool = False, budget_class: str | None = None) -> float:
+def inner_time_s(phase8: bool, cpw: bool = False, budget_class: str | None = None, general=None) -> float:
     """The analysis budget of a fresh inner analysis: the input family's product budget (per budget class)."""
     return resolve_settings({"preset": INNER_PRESET}, phase8=phase8, cpw=cpw,
-                            budget_class=budget_class)[0]["budget"]["time_s"]
+                            budget_class=budget_class, general=general)[0]["budget"]["time_s"]
 
 
 def _band_text(band: tuple[float | None, float]) -> str:
@@ -675,6 +684,8 @@ def _z(kind: str, c: float, c0: float, name: str) -> float:
 def _start(search: _Search) -> tuple[float, float | None, list[str]]:
     """(x0, reported seed, warnings): the closed-form seed, the Newton step, or the range centre."""
     req, warnings = search.req, []
+    if req.pair is not None:
+        return *search.start(), warnings
     if req.family in ("surface_ms", "coated_ms", "embedded_ms", "cpw", "gcpw") and req.vary == "s":
         s0 = min(max(float(req.structure["w"]), req.lo), req.hi)  # s = w, inside the range
         z0, _ = search.fresh(s0)
@@ -723,6 +734,8 @@ def _seed_first(search: _Search, x0: float, a: float, b: float) -> bool:
     fresh analysis and can add one."""
     if getattr(search, "stackup", None) is None:  # a search without inputs (a stub with no stackup):
         return False  # the default path
+    if search.req.pair is not None:
+        return search.seed_first(x0, a, b)
     if any(x == x0 for x, _, _ in search.records):
         return False
     p = PRESET_VALUES[INNER_PRESET]
@@ -961,9 +974,12 @@ def _bracket(search: _Search, x0: float, warnings: list[str]) -> tuple[float, fl
         f"({INNER_PRESET}){why}", reachable=span)
 
 
-def synthesize(stackup: dict, structure: dict, settings: dict | None = None, *, laminates: dict | None = None) -> dict:
+def synthesize(stackup: dict, structure: dict, settings: dict | None = None, *, laminates: dict | None = None,
+               target: dict | None = None, vary: str | None = None, range: Sequence[float] | None = None) -> dict:
     """Find one dimension or the εr for a target impedance (z0 of a single line; zdiff or zodd of a pair): w, s (pairs),
-    h, h_top (stripline), t, g (cpw, gcpw) or er, as `structure.solve.vary` names it.
+    h, h_top (stripline), t, g (cpw, gcpw) or er, as ``vary`` names it. ``target`` is the impedance with its value in Ω, as
+    ``{"z0": 50}``, and ``range`` the lowest and highest value of the search; the three are the keys of `structure.solve`,
+    which may hold them instead. ``schema`` may be left out of the stackup and the structure.
 
     Returns the full `analyze()` result of the synthesized geometry at the requested preset with the
     `synthesis` block. Raises InvalidInputError, UnsupportedStructureError,
@@ -974,19 +990,24 @@ def synthesize(stackup: dict, structure: dict, settings: dict | None = None, *, 
     """
     prepare()
     t0 = time.perf_counter()
+    stackup, structure = completed(stackup, structure, target=target, vary=vary, range=range)
+    settings = plain(settings)
+    if isinstance(structure, dict) and "solve" not in structure:
+        raise InvalidInputError("structure.solve", 'give the target and what to vary, as target={"z0": 50}, vary="w"')
     refuse_reference(stackup, SYNTHESIS_REFUSAL, laminates)  # synthesis is lossless
-    if isinstance(structure, dict) and structure.get("broadside_layer") is not None:
-        raise UnsupportedStructureError("synthesis of a broadside pair is not supported yet")
-    if isinstance(structure, dict) and structure.get("w2") not in (None, structure.get("w")):
-        raise UnsupportedStructureError("synthesis of a pair of two widths is not supported yet")
+    from cuzo.synth.pairs import PairSearch, reported, request
+
     if isinstance(structure, dict) and structure.get("widths") is not None:
         raise UnsupportedStructureError("synthesis of three or four lines is not supported yet")
     resolved, _ = resolve_settings(settings)
-    req = _request(stackup, structure)
-    if req.phase8 or req.cpw:  # the family's analysis budget: the final reserve and the total
-        resolved, _ = resolve_settings(settings, phase8=req.phase8, cpw=req.cpw, budget_class=req.budget_class)
+    req = request(stackup, structure) or _request(stackup, structure)
+    general = None if req.pair is None else req.pair.general
+    if req.phase8 or req.cpw or general:  # the family's analysis budget: the final reserve and the total
+        resolved, _ = resolve_settings(settings, phase8=req.phase8, cpw=req.cpw, budget_class=req.budget_class, general=general)
     p_final = resolve_settings({"preset": resolved["preset"]}, phase8=req.phase8, cpw=req.cpw,
-                               budget_class=req.budget_class)[0]["budget"]["time_s"]  # the final analysis's reserve
+                               budget_class=req.budget_class, general=general)[0]["budget"]["time_s"]  # the final analysis's reserve
+    if req.analysis_s is not None and resolved["preset"] == "product":
+        p_final = req.analysis_s
     caller_budget = (settings or {}).get("budget") or {}
     # the default search budget: per family at product, SEARCH_BUDGET_S at fine
     search_s = req.search_s if resolved["preset"] == "product" else SEARCH_BUDGET_S[resolved["preset"]]
@@ -1000,7 +1021,7 @@ def synthesize(stackup: dict, structure: dict, settings: dict | None = None, *, 
     budget = {k: resolved["budget"][k] for k in ("max_nodes", "max_iterations")}
     # k = the caller's search budget / the default one = total / the default total (the default proportion), ≥ 1
     inner_scale = max(1.0, total / (search_s + p_final))
-    search = _Search(stackup, req, budget, t0 + total - reserve, inner_scale=inner_scale)
+    search = (_Search if req.pair is None else PairSearch)(stackup, req, budget, t0 + total - reserve, inner_scale=inner_scale)
     warnings: list[str] = list(req.warnings)
     converged, iterations, x0, seed, bracket = True, 0, None, None, None
     try:
@@ -1055,12 +1076,13 @@ def synthesize(stackup: dict, structure: dict, settings: dict | None = None, *, 
     final_stackup, final_structure = search.inputs(x)
     if req.tolerances is not None:
         final_structure = {**final_structure, "tolerances": req.tolerances}
-    final = solve(final_stackup, final_structure, final_settings).result
-    achieved = final["outputs"][TARGETS[req.name]]
+    of_target = {} if req.pair is None else {"band_of": req.name}  # a pair solved whole: the band of the target's quantity
+    final = solve(final_stackup, final_structure, final_settings, **of_target).result
+    achieved = final["outputs"][TARGETS[req.name]] if req.pair is None else reported(final, req.name)[0]
     logger.debug("synthesis: %s = %.6g%s, %s %.6g Ω, %d fresh + %d morphed evaluations, %d Brent iterations, %.3f s",
                  req.vary, x, req.unit, req.name, achieved, search.fresh_count, search.morphed_count, iterations,
                  time.perf_counter() - t0)
-    return {
+    return python_numbers({
         **final,
         "input_hash": digest,
         "settings": resolved,
@@ -1078,5 +1100,5 @@ def synthesize(stackup: dict, structure: dict, settings: dict | None = None, *, 
             "converged": converged,
             "warnings": warnings,
         },
-    }
+    })
 

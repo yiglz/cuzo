@@ -7,9 +7,11 @@ K. G. Siebert, "Quasi-optimal convergence rate for an adaptive finite element me
 least a fraction θ of the total: Σ_marked η² ≥ θ Σ η². Dörfler writes θ_D² for our θ, so θ = 0.6 is
 θ_D = √0.6 ≈ 0.775.
 
-Refinement: newest-vertex bisection of the marked elements (mesh/bisect.py). `strategy` is a checked one-value
-argument.
+Refinement: newest-vertex bisection of the marked elements (mesh/bisect.py), once or, with ``bisections`` > 1, their
+descendants again. `strategy` is a checked one-value argument.
 """
+
+from dataclasses import replace
 
 import numpy as np
 
@@ -29,7 +31,13 @@ def dorfler_mark(eta2: np.ndarray, theta: float) -> np.ndarray:
     return marked
 
 
-def refine(strategy: str, mesh: Mesh, marked: np.ndarray, problem: Problem2D, settings: MeshSettings) -> Mesh:
-    if strategy == "bisect":
-        return bisect(mesh, marked)
-    raise ValueError(f"unknown refinement strategy '{strategy}'")
+def refine(strategy: str, mesh: Mesh, marked: np.ndarray, problem: Problem2D, settings: MeshSettings,
+           bisections: int = 1) -> Mesh:
+    if strategy != "bisect":
+        raise ValueError(f"unknown refinement strategy '{strategy}'")
+    if bisections < 1:
+        raise ValueError("bisections must be at least 1")
+    for _ in range(bisections - 1):  # bisect with the element numbers in place of the regions: each child knows its parent
+        numbered = bisect(replace(mesh, region=np.arange(len(mesh.triangles))), marked)
+        mesh, marked = replace(numbered, region=mesh.region[numbered.region]), marked[numbered.region]
+    return bisect(mesh, marked)

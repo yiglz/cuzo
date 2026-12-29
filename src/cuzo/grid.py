@@ -198,13 +198,50 @@ def _between(build: Callable[..., Curve], y: list[np.ndarray], f: np.ndarray, q:
 
 
 # ------------------------------------------------------------------------------------------------ the grid
+GRID_KEYS = ("n_conductors", "loss_model", "lossless")  # of the result, for a grid
+FILE_KEYS = (*GRID_KEYS, "family", "input_hash", "solver_version")  # and for a file's header
+POINT_KEYS = ("f_hz", "modes", "r_matrix", "l_matrix", "g_matrix", "c_matrix", "converged")
+
+
+def frequency_list(frequencies_hz: Iterable[float]) -> list[float]:
+    """The caller's frequencies as a list; refused where they are none."""
+    if isinstance(frequencies_hz, (str, bytes)) or not isinstance(frequencies_hz, Iterable):
+        raise InvalidInputError("frequencies_hz", "must be a list of frequencies in Hz")
+    return list(frequencies_hz)
+
+
+def check_fields(result: dict, keys: tuple[str, ...]) -> None:
+    """Refuses a result with one of ``keys`` missing, or a point with a field missing that a grid or a file is made of."""
+    def refuse(path: str, key: str) -> None:
+        raise InvalidInputError(path, f"is incomplete: '{key}' is missing; give the result as analyze() returned it")
+
+    for key in keys:
+        if key not in result:
+            refuse("result", key)
+    for i, p in enumerate(result["points"]):
+        path = f"result.points[{i}]"
+        for key in POINT_KEYS:
+            if not isinstance(p, dict) or key not in p:
+                refuse(path, key)
+        if isinstance(p["modes"], dict):
+            for name, m in p["modes"].items():
+                for key in ("l", "g", "c", "est", *(("r", "trunc") if p["r_matrix"] is not None else ())):
+                    if not isinstance(m, dict) or key not in m:
+                        refuse(f"{path}.modes.{name}", key)
+        elif p["r_matrix"] is not None and "rl_est" not in p:
+            refuse(path, "rl_est")
+
+
 def _checked(result: dict, frequencies_hz: Iterable[float]) -> tuple[list[dict], np.ndarray, np.ndarray, str | None]:
     """The result's points, their frequencies and the grid, checked; and, for a result without the listed points, the note
     that C has no limit."""
     if not isinstance(result, dict) or result.get("schema") != "result-v1":
         raise InvalidInputError("result.schema", "must be 'result-v1'")
+    if not result.get("points"):
+        raise InvalidInputError("result", "holds no frequency points; analyze() gives them with structure.solve.frequencies_hz")
+    check_fields(result, GRID_KEYS)
     points = result["points"]
-    q = np.array([number(x, f"frequencies_hz[{i}]") for i, x in enumerate(frequencies_hz)])
+    q = np.array([number(x, f"frequencies_hz[{i}]") for i, x in enumerate(frequency_list(frequencies_hz))])
     if not len(q):
         raise InvalidInputError("frequencies_hz", "must hold at least one frequency")
     if (np.diff(q) <= 0.0).any():

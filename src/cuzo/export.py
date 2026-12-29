@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import logging
 import re
+import textwrap
 from collections.abc import Iterable
 from os import PathLike
 from pathlib import Path
@@ -54,8 +55,9 @@ import numpy as np
 
 from cuzo.errors import InvalidInputError
 from cuzo.geometry._fields import positive
-from cuzo.grid import NO_C_LIMIT, NO_LIMIT, QUANTITIES, frequency_grid, maxwell
+from cuzo.grid import FILE_KEYS, NO_C_LIMIT, NO_LIMIT, QUANTITIES, check_fields, frequency_grid, frequency_list, maxwell
 from cuzo import export_general as eg
+from cuzo import file_check
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +66,7 @@ STEPS = np.linspace(-1.0, 1.0, 9)  # chosen: the shares of L's and C's errors at
 SAME_MATRIX = 1e-9  # chosen: of a matrix's largest entry; above the rounding of a result, below any estimate
 PORTS = {"single": ["1", "2"], "pair": ["1", "2", "3", "4"], "mixed": ["D1,2", "D3,4", "C1,2", "C3,4"]}
 EDGE_SHARE = 1e-6  # relative: a requested frequency that is a solved point
+ISS_LINE = 1024  # characters: the longest line of an IBIS-ISS file (Version 1.0, "Input File Guidelines")
 UNITS = {"r": "ohm_per_m", "l": "h_per_m", "g": "s_per_m", "c": "f_per_m"}
 
 NO_POINTS = "holds no frequency points; analyze() gives them with structure.solve.frequencies_hz"
@@ -141,9 +144,10 @@ def _checked(result: dict, allow_zero_r: bool) -> bool:
     points = result.get("points")
     if not points:
         raise InvalidInputError("result", NO_POINTS)
+    check_fields(result, FILE_KEYS)
     if isinstance(points[0]["modes"], list):
         n = result["n_conductors"]
-        if n not in (2, 3, 4) or any(len(p["modes"]) != n or len(p["c_matrix"]) != n for p in points):
+        if n not in (2, 3, 4) or any(len(p["modes"]) != n for p in points):
             raise InvalidInputError("result", NOT_A_LINE)
     elif set(points[0]["modes"]) != {1: {"single"}, 2: {"odd", "even"}}.get(result["n_conductors"]):
         raise InvalidInputError("result", NOT_A_LINE)
@@ -152,6 +156,7 @@ def _checked(result: dict, allow_zero_r: bool) -> bool:
             raise InvalidInputError(f"result.points[{i}]", NOT_COMPUTED)
         if p["r_matrix"] is None and not allow_zero_r:
             raise InvalidInputError(f"result.points[{i}]", NO_R)
+    file_check.lines(result)
     return points[0]["r_matrix"] is None
 
 
@@ -254,9 +259,13 @@ def _s_parameters(result: dict, length: float, z_ref: float, mixed_mode: bool, a
     if mixed_mode and result["n_conductors"] != 2:
         raise InvalidInputError("mixed_mode", NOT_A_PAIR)
     if _general(result):
-        return _general_s(result, length_m, z0, mixed_mode, zero_r, frequencies_hz)
+        out = _general_s(result, length_m, z0, mixed_mode, zero_r, frequencies_hz)
+        file_check.network(out[0]["f_hz"], out[3])
+        return out
     grid = _grid(result, frequencies_hz)
+    file_check.tables(grid["f_hz"], grid["matrices"], result["n_conductors"])
     s, est = _network(_modes_s(grid, length_m, z0), mixed_mode)
+    file_check.network(grid["f_hz"], s)
     return grid, zero_r, PORTS["mixed" if mixed_mode else "single" if s.shape[1] == 2 else "pair"], s, est
 
 
@@ -298,9 +307,23 @@ def touchstone(result: dict, length: float, *, z_ref: float = 50.0, mixed_mode: 
     The comments give the version, the input's hash, the largest relative estimates of R, L, G and C and the largest
     estimates of S, the step of R and L where the mesh changes, the points that did not converge and, with
     ``frequencies_hz``, the largest part that the interpolation adds; the solved points are then marked."""
+    return _touchstone(result, length, z_ref, mixed_mode, allow_zero_r, frequencies_hz)
+
+
+def _version_2(ports: int, points: int, z0: float) -> list[str]:
+    """The lines before the data of a single-ended Version 2.0 file, which states its number of ports
+    (Touchstone File Format Specification, Version 2.0, IBIS Open Forum, 2009)."""
+    order = ["[Two-Port Data Order] 21_12"] if ports == 2 else []
+    return ["[Version] 2.0", f"# Hz S RI R {z0!r}", f"[Number of Ports] {ports}", *order, f"[Number of Frequencies] {points}",
+             "[Reference] " + " ".join([repr(z0)] * ports), "[Network Data]"]
+
+
+def _touchstone(result: dict, length: float, z_ref: float, mixed_mode: bool, allow_zero_r: bool,
+                frequencies_hz: Iterable[float] | None, version_2: bool = False) -> str:
+    """`touchstone`'s text; with ``version_2`` a single-ended file is written in Version 2.0."""
     grid, zero_r, ports, s, est = _s_parameters(result, length, z_ref, mixed_mode, allow_zero_r, frequencies_hz)
     if grid.get("general"):
-        return _general_touchstone(result, length, float(z_ref), mixed_mode, grid, zero_r, ports, s, est)
+        return _general_touchstone(result, length, float(z_ref), mixed_mode, grid, zero_r, ports, s, est, version_2)
     z0, f, n = float(z_ref), grid["f_hz"], len(ports)
     of, where = (("a uniform line", "ports 1 and 2 are the line's two ends") if n == 2 else
                  ("a uniform symmetric pair", "ports 1 and 2 are traces 1 and 2 at one end, 3 and 4 the same at the other"))
@@ -320,7 +343,8 @@ def touchstone(result: dict, length: float, *, z_ref: float = 50.0, mixed_mode: 
         lines += ["[Version] 2.1", f"# Hz S RI R {z0!r}", "[Number of Ports] 4", f"[Number of Frequencies] {len(f)}",
                   "[Reference] " + " ".join([repr(z0)] * 4), f"[Mixed-Mode Order] {' '.join(ports)}", "[Network Data]"]
     else:
-        lines += [f"# Hz S RI R {z0!r}", "! f S11 S21 S12 S22 (real, imaginary)" if n == 2 else
+        lines += [*(_version_2(n, len(f), z0) if version_2 else [f"# Hz S RI R {z0!r}"]),
+                  "! f S11 S21 S12 S22 (real, imaginary)" if n == 2 else
                   "! f and the rows S1j, S2j, S3j, S4j, j = 1 to 4 (real, imaginary)"]
     # a 2-port's four values stand on one line in the order S11 S21 S12 S22, a 4-port's rows on one line each
     blocks = s.transpose(0, 2, 1).reshape(len(f), 1, 4) if n == 2 else s
@@ -328,7 +352,7 @@ def touchstone(result: dict, length: float, *, z_ref: float = 50.0, mixed_mode: 
         for i, row in enumerate(rows):
             lines.append(" ".join([*([] if i else [repr(float(fi))]), *(f"{v:.12e}" for z in row for v in (z.real, z.imag)),
                                    *(["! solved"] if solved and not i and frequencies_hz is not None else [])]))
-    if mixed_mode:
+    if mixed_mode or version_2:
         lines.append("[End]")
     logger.debug("touchstone: %d ports, %d points, length %g um", n, len(f), length)
     return "\n".join(lines) + "\n"
@@ -344,13 +368,14 @@ def write_touchstone(result: dict, length: float, path: str | PathLike[str], *, 
                      mixed_mode: bool = False, allow_zero_r: bool = False,
                      frequencies_hz: Iterable[float] | None = None) -> Path:
     """Write `touchstone`'s text to ``path``, whose name ends in ``.s2p`` for a single line, in ``.s4p`` for a pair, or in
-    ``.ts``, and return the path. An existing file is replaced; nothing is written when the result is refused."""
+    ``.ts``, and return the path. A ``.ts`` file states its number of ports: it is of Version 2.0, or 2.1 with
+    ``mixed_mode``. An existing file is replaced; nothing is written when the result is refused."""
     n = result.get("n_conductors") if isinstance(result, dict) else None
     suffix = f".s{2 * n}p" if n in (2, 3, 4) else ".s2p"
     if Path(path).suffix.lower() not in (suffix, ".ts"):
         raise InvalidInputError("path", f"must end in {suffix}, the extension of a {suffix[2]}-port Touchstone file, or in .ts")
-    return _write(path, touchstone(result, length, z_ref=z_ref, mixed_mode=mixed_mode, allow_zero_r=allow_zero_r,
-                                   frequencies_hz=frequencies_hz))
+    return _write(path, _touchstone(result, length, z_ref, mixed_mode, allow_zero_r, frequencies_hz,
+                                    version_2=Path(path).suffix.lower() == ".ts" and not mixed_mode))
 
 
 # ------------------------------------------------------------------------------------------- tables of R, L, G, C
@@ -374,12 +399,23 @@ def _mutual(grid: dict, zero_r: bool) -> list[str]:
     return [f"largest relative estimates of the mutual entries (row 1, column 2): {_largest(est, zero_r)}"]
 
 
+def _table_text(lines: list[str]) -> str:
+    """The lines of a W-element file, a line longer than the format's 1024 characters (IBIS-ISS 1.0, "Input File Guidelines") split
+    into comment or continuation lines of its own kind."""
+    out = []
+    for x in lines:
+        out += [x] if len(x) <= ISS_LINE else [x[:2] + y for y in textwrap.wrap(x[2:], ISS_LINE - 2, break_long_words=False,
+                                                                                break_on_hyphens=False)]
+    return "\n".join(out) + "\n"
+
+
 def w_element(result: dict, *, name: str = "line", allow_zero_r: bool = False,
               frequencies_hz: Iterable[float] | None = None) -> str:
     """The text of a W-element table: a `.MODEL` ``name`` of type W with MODELTYPE=TABLE and one SP model each for L, C, R
     and G per metre, for a netlist's `Wxxx … N=1 (or 2) L=<length in m> TABLEMODEL=name`.
 
-    The matrices are in Maxwellian form (a pair's C12 and G12 are negative), their lower triangle row by row; the
+    The matrices are in Maxwellian form (a pair's C12 is negative; G12 is positive where the lossy dielectric lies beside
+    the plane and a low-loss one beside the traces), their lower triangle row by row; the
     frequencies are listed (SPACING=POI) and linear interpolation is asked for. ``allow_zero_r`` writes a
     result without conductor loss without an R table, which means R = 0; ``frequencies_hz`` as for `touchstone`.
 
@@ -395,6 +431,9 @@ def w_element(result: dict, *, name: str = "line", allow_zero_r: bool = False,
         raise InvalidInputError("result" if frequencies_hz is None else "frequencies_hz", NO_DC)
     limits = {k: _infinity(result, grid, k) for k in ("l", "c")}
     n = result["n_conductors"]
+    file_check.tables(grid["f_hz"], grid["matrices"], n)
+    for k in limits:
+        file_check.matrix(limits[k][0][0], n, k, f"{k.upper()} at infinite frequency")
     low = [(i, j) for i in range(n) for j in range(i + 1)]
     nodes = " ".join([*(f"in{i + 1}" for i in range(n)), "ref", *(f"out{i + 1}" for i in range(n)), "ref"])
     top = f"{grid['f_hz'][-1]:g} Hz"
@@ -425,7 +464,7 @@ def w_element(result: dict, *, name: str = "line", allow_zero_r: bool = False,
         lines += [f"+ {float(f)!r} {entries(m)}" for f, m in zip(grid["f_hz"], grid["matrices"][k])]
         lines.append("+ )")
     logger.debug("w_element: %d conductors, %d points", n, len(grid["f_hz"]))
-    return "\n".join(lines) + "\n"
+    return _table_text(lines)
 
 
 def write_w_element(result: dict, path: str | PathLike[str], *, name: str = "line", allow_zero_r: bool = False,
@@ -447,6 +486,7 @@ def csv_table(result: dict, *, allow_zero_r: bool = False, frequencies_hz: Itera
     if _general(result):
         return _general_csv(result, zero_r, frequencies_hz)
     grid = _grid(result, frequencies_hz)
+    file_check.tables(grid["f_hz"], grid["matrices"], result["n_conductors"])
     entries = [(q, 0, j) for j in range(result["n_conductors"]) for q in QUANTITIES]
     m = grid["matrices"]
     head = [_title(result, "R, L, G and C per metre"), f"family {result['family']}", f"input {result['input_hash']}",
@@ -512,7 +552,7 @@ def _general_points(result: dict, zero_r: bool, frequencies_hz: Iterable[float] 
     absolute estimates."""
     points = result["points"]
     if frequencies_hz is not None:
-        q = [float(positive(x, f"frequencies_hz[{i}]") if x else 0.0) for i, x in enumerate(frequencies_hz)]
+        q = [float(positive(x, f"frequencies_hz[{i}]") if x else 0.0) for i, x in enumerate(frequency_list(frequencies_hz))]
         if not q or any(b <= a for a, b in zip(q, q[1:])):
             raise InvalidInputError("frequencies_hz", "must hold at least one frequency, strictly increasing")
         f = [p["f_hz"] for p in points]
@@ -577,9 +617,9 @@ def _general_s(result: dict, length_m: float, z0: float, mixed_mode: bool, zero_
 
 
 def _general_touchstone(result: dict, length: float, z0: float, mixed_mode: bool, grid: dict, zero_r: bool,
-                        ports: list[str], s: np.ndarray, est: np.ndarray) -> str:
-    """`touchstone` of a general line: 2N ports, Version 1.x (rows of at most four values per line), or a pair's mixed
-    mode in Version 2.1 with the conversion terms."""
+                        ports: list[str], s: np.ndarray, est: np.ndarray, version_2: bool = False) -> str:
+    """`touchstone` of a general line: 2N ports, Version 1.x or 2.0 (rows of at most four values per line), or a pair's
+    mixed mode in Version 2.1 with the conversion terms."""
     n, f, m = result["n_conductors"], grid["f_hz"], len(ports)
     head = [_title(result, f"{'mixed-mode ' if mixed_mode else ''}S-parameters of a uniform line of {n} conductors"),
             f"family {result['family']}, length {float(length)!r} um; ports 1 to {n} are traces 1 to {n} at one end, "
@@ -594,7 +634,7 @@ def _general_touchstone(result: dict, length: float, z0: float, mixed_mode: bool
         lines += ["[Version] 2.1", f"# Hz S RI R {z0!r}", "[Number of Ports] 4", f"[Number of Frequencies] {len(f)}",
                   "[Reference] " + " ".join([repr(z0)] * 4), f"[Mixed-Mode Order] {' '.join(ports)}", "[Network Data]"]
     else:
-        lines += [f"# Hz S RI R {z0!r}",
+        lines += [*(_version_2(m, len(f), z0) if version_2 else [f"# Hz S RI R {z0!r}"]),
                   f"! f and the rows S1j to S{m}j, j = 1 to {m} (real, imaginary), at most four values per line"]
     for fi, rows in zip(f, s):
         first = True
@@ -603,7 +643,7 @@ def _general_touchstone(result: dict, length: float, z0: float, mixed_mode: bool
                 lines.append(" ".join([*([repr(float(fi))] if first else []),
                                        *(f"{v:.12e}" for z in row[c0:c0 + 4] for v in (z.real, z.imag))]))
                 first = False
-    if mixed_mode:
+    if mixed_mode or version_2:
         lines.append("[End]")
     logger.debug("touchstone: %d ports, %d points, length %g um (general line)", m, len(f), length)
     return "\n".join(lines) + "\n"
@@ -611,44 +651,48 @@ def _general_touchstone(result: dict, length: float, z0: float, mixed_mode: bool
 
 def _general_limits(result: dict, pts: list[dict]) -> dict[str, tuple[np.ndarray, str]]:
     """L and C at infinite frequency of a general line: L the lossless L, C the dielectric model's limit per entry
-    (`cuzo.grid`); each with its largest relative estimate as text. Refused where none is stated."""
+    (`cuzo.grid`); each with its largest absolute estimate over the matrix's largest entry as text, as `_general_head`
+    states them: an entry of two traces far apart is thousands of times smaller than the diagonal, and its own relative
+    estimate says little about the matrix. Refused where none is stated."""
     from cuzo import grid as gr
 
     p0 = result["points"][0]
-    if not isinstance(p0["modes"], list) and any(m.get("smooth") for m in p0["modes"].values()):
+    if (p0.get("smooth") if isinstance(p0["modes"], list) else any(m.get("smooth") for m in p0["modes"].values())):
         raise InvalidInputError("result", NO_TABLE.format(why=NO_LIMIT))
     n = result["n_conductors"]
     lossless = result["lossless"]
     l_inf = np.asarray(lossless["outputs"]["l_matrix"], float)
     q = lossless["quality"]
     if isinstance(p0["modes"], list):
-        rel = [v for row in q["est_error_matrices"]["l_matrix"] for v in row]
-    else:
+        rel = q["est_error_matrices"]["l_matrix"]
+        parts = [0.0 if x == 0.0 else None if e is None else e * abs(x) for xs, es in zip(l_inf, rel) for x, e in zip(xs, es)]
+    else:  # each entry within half the sum of the two modes' absolute estimates
+        o, e = l_inf[0, 0] - l_inf[0, 1], l_inf[0, 0] + l_inf[0, 1]
         rel = [q["est_error_by_output"].get(f"eps_eff_{k}") for k in ("odd", "even")]
-    l_text = "L not available" if any(v is None for v in rel) else f"L {max(rel):.1e}"
+        parts = [None if None in rel else 0.5 * (rel[0] * abs(o) + rel[1] * abs(e))]
+    l_text = "L not available" if None in parts else f"L {max(parts) / np.abs(l_inf).max():.1e}"
     bands = sorted({(d["f1_hz"], d["f2_hz"]) for d in result["loss_model"]["dielectric"].values()
                     if d["model"] == "wideband_debye"})
     f = np.array([x["f_hz"] for x in pts])
     c = np.array([x["mats"]["c"] for x in pts])
     if not bands:
-        c_inf, parts = c[-1], [pts[-1]["est"]["c"]]
-        c_rel = None if parts[0] is None else max(parts[0][i, j] / abs(c_inf[i, j]) for i in range(n) for j in range(n)
-                                                  if c_inf[i, j] != 0.0)
+        c_inf, c_abs = c[-1], pts[-1]["est"]["c"]
+        c_abs = None if c_abs is None else float(np.max(c_abs))
     else:
         all_f = np.array([p["f_hz"] for p in result["points"]], dtype=float)
         needed = gr.solve_frequencies(all_f[-1]) if all_f[-1] > 0.0 else [0.0, gr.EDGE_HZ]
         missing = [x for x in needed if not np.isclose(all_f, x, rtol=gr.SAME, atol=0.0).any()]
         if missing or len(f) != len(all_f):
             raise InvalidInputError("result", NO_TABLE.format(why=NO_C_LIMIT.format(n=len(needed), top=all_f[-1], rough="")))
-        c_inf, c_rel = np.zeros((n, n)), 0.0
+        c_inf, c_abs = np.zeros((n, n)), 0.0
         for i in range(n):
             for j in range(i, n):
                 e = None if pts[-1]["est"]["c"] is None else np.array([x["est"]["c"][i, j] / abs(x["mats"]["c"][i, j])
                                                                        for x in pts])
                 v = gr._c_at_infinity(bands, f, c[:, i, j], e)
                 c_inf[i, j] = c_inf[j, i] = v["value"]
-                c_rel = None if c_rel is None or v["est"] is None else max(c_rel, v["est"] + v["added"])
-    c_text = "C not available" if c_rel is None else f"C {c_rel:.1e}"
+                c_abs = None if c_abs is None or v["est"] is None else max(c_abs, (v["est"] + v["added"]) * abs(v["value"]))
+    c_text = "C not available" if c_abs is None else f"C {c_abs / np.abs(c_inf).max():.1e}"
     return {"l": (l_inf, l_text), "c": (c_inf, c_text)}
 
 
@@ -659,14 +703,16 @@ def _general_w_element(result: dict, name: str, zero_r: bool, frequencies_hz: It
         raise InvalidInputError("result" if frequencies_hz is None else "frequencies_hz", NO_DC)
     limits = _general_limits(result, pts)
     n = result["n_conductors"]
+    for k in limits:
+        file_check.matrix(limits[k][0], n, k, f"{k.upper()} at infinite frequency")
     low = [(i, j) for i in range(n) for j in range(i + 1)]
     nodes = " ".join([*(f"in{i + 1}" for i in range(n)), "ref", *(f"out{i + 1}" for i in range(n)), "ref"])
     top = f"{pts[-1]['f_hz']:g} Hz"
     head = [_title(result, "R, L, G and C per metre as a W-element table (IBIS-ISS 1.0)"),
             f"family {result['family']}; use: Wxxx {nodes} N={n} L=<length in m> TABLEMODEL={name}",
             f"input {result['input_hash']}", *_general_head(result, pts, zero_r),
-            "L at infinite frequency is the lossless L, C the dielectric model's limit; relative estimates: "
-            f"{limits['l'][1]}, {limits['c'][1]}",
+            "L at infinite frequency is the lossless L, C the dielectric model's limit; estimates relative to each matrix's "
+            f"largest entry: {limits['l'][1]}, {limits['c'][1]}",
             f"above {top} {'G keeps its' if zero_r else 'R and G keep their'} last value{'' if zero_r else 's'}",
             "matrices in Maxwellian form, the lower triangle row by row: " + ", ".join(f"{i + 1}{j + 1}" for i, j in low)]
     tables = [k for k in ("l", "c", "r", "g") if not (k == "r" and zero_r)]
@@ -684,7 +730,7 @@ def _general_w_element(result: dict, name: str, zero_r: bool, frequencies_hz: It
         lines += [f"+ {x['f_hz']!r} {entries(x['mats'][k])}" for x in pts]
         lines.append("+ )")
     logger.debug("w_element: %d conductors, %d points (general line)", n, len(pts))
-    return "\n".join(lines) + "\n"
+    return _table_text(lines)
 
 
 def _general_csv(result: dict, zero_r: bool, frequencies_hz: Iterable[float] | None) -> str:

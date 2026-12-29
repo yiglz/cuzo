@@ -7,8 +7,9 @@ What moves (the names are those of the tolerance keys):
 - t: the thickness of the signal layer (cpw, gcpw: of the coplanar grounds too), at fixed h and h_top; a trapezoid keeps
   its etch factor;
 - g: the coplanar gap (cpw, gcpw);
-- er: the εr of the slab under the trace (microstrip, cpw, gcpw), or of every dielectric of a homogeneous stripline; a
-  fill material of that same εr moves with it.
+- er: the εr of the slab under the trace (microstrip, cpw, gcpw) and of the slabs under it that have the same εr, or of
+  every dielectric of a homogeneous stripline, those between the traces of a broadside pair included; a fill material of
+  that same εr moves with it, on both trace layers of a broadside pair.
 
 Which way Z moves (`rising`), for the exact problem. Z = 1/(c0·√(C·C0)) falls when C and C0 both rise, or one of them
 rises and the other stays. Two principles ([PS] G. Pólya, G. Szegő, *Isoperimetric Inequalities in Mathematical Physics*,
@@ -59,7 +60,7 @@ class Moved:
 
     name: str
     layers: tuple[str, ...] = ()  # stackup ids whose thickness (h, h_top, t) or εr (er) is the variable; () for w, s, g
-    fill: bool = False  # er: the signal layer's own fill material moves too
+    fills: tuple[str, ...] = ()  # er: the trace layers whose own fill material moves too
 
 
 @dataclass(frozen=True)
@@ -68,7 +69,7 @@ class Varied:
 
     name: str
     layers: tuple[str, ...]  # as `Moved`
-    fill: bool  # as `Moved`
+    fills: tuple[str, ...]  # as `Moved`
     rising: bool | None  # Z rises with the variable (True), falls (False), or not derived (None)
     lo: float
     hi: float
@@ -84,7 +85,7 @@ def inputs_at(stackup: dict, structure: dict, v: Moved | Varied, x: float) -> tu
         if layer["id"] in v.layers:
             layer = ({**layer, "material": {**layer["material"], "er": x}} if v.name == "er"
                      else {**layer, "thickness": x})
-        if v.fill and layer["id"] == structure["signal_layer"]:
+        if layer["id"] in v.fills:
             layer = {**layer, "fill": {**layer["fill"], "er": x}}
         layers.append(layer)
     return {**stackup, "layers": layers}, structure
@@ -160,16 +161,20 @@ def moved(r, signal, vary: str, path: str = "structure.solve.vary") -> Moved:
         return Moved(vary, (signal.id,))
     if vary != "er":
         return Moved(vary)
-    own_fill = not isinstance(signal.fill, (str, type(None)))  # a material of its own beside the trace
+    own = {f"{i}.fill": i for i in (r.trace_layer_ids or (signal.id,))}
+    fills = tuple(own[k] for k in (*r.fill_ids, *r.fill_ids_upper) if k in own)  # a material of its own beside a trace
     if microstrip:
         if len(r.fill_ids) == 2:  # equal neighbours and no side named: the fill would have to follow one of them
             raise refuse("er moves the substrate, and the trace-layer fill can belong to the substrate or to the cover "
                          "(equal εr): give the signal layer's `fill` ('above' or 'below')")
-        return Moved(vary, (below[0],), own_fill and r.er_fill == r.er_below)
-    values = {r.er_below, r.er_above, r.er_fill, *(e for _, e in (*(r.below or ()), *(r.above or ())))}
+        same = (below[0],) if r.below is None else tuple(i for i, (_, e) in zip(below, r.below) if e == r.er_below)
+        return Moved(vary, same, fills if r.er_fill == r.er_below else ())
+    values = {r.er_below, r.er_above, r.er_fill, *(e for _, e in (*(r.below or ()), *r.mid, *(r.above or ())))}
+    if r.er_fill_upper is not None:
+        values.add(r.er_fill_upper)
     if len(values) != 1:
         raise refuse("er needs a stripline of one εr; this one has " + ", ".join(f"{e:g}" for e in sorted(values)))
-    return Moved(vary, (*r.ids_below, *r.ids_above), own_fill)
+    return Moved(vary, (*r.ids_below, *r.ids_mid, *r.ids_above), fills)
 
 
 def varied(r, signal, vary: str, etch: dict | None) -> Varied:
@@ -188,4 +193,4 @@ def varied(r, signal, vary: str, etch: dict | None) -> Varied:
         lo, hi = RANGE_LO * min(r.w, r.h), RANGE_HI * max(r.w, r.h)
     else:
         lo, hi = ER_LO, ER_HI
-    return Varied(vary, m.layers, m.fill, _rising(r, vary), lo, hi, limit)
+    return Varied(vary, m.layers, m.fills, _rising(r, vary), lo, hi, limit)

@@ -139,3 +139,17 @@ def dielectric_alpha(l: np.ndarray, g: np.ndarray, c: np.ndarray, f_hz: float) -
     omega = 2.0 * math.pi * f_hz
     gam = _modes(1j * omega * np.asarray(l, float), np.asarray(g, float) + 1j * omega * np.asarray(c, float))
     return [float(a) for a in gam.real]
+
+
+def roughness_shares(r: np.ndarray, r_smooth: np.ndarray, l: np.ndarray, g: np.ndarray, c: np.ndarray,
+                     f_hz: float) -> list[float]:
+    """The part of every mode's copper loss that roughness causes, by increasing β: iᴴ(R − R_smooth)i / iᴴRi with the
+    mode's own currents i, the eigenvector of YZ (I″ = YZ·I [Paul]); iᴴRi/2 is the power per metre that the mode loses in the
+    copper. One set of modes serves both parts, so close modes, which roughness mixes, need no matching with the smooth
+    line's."""
+    omega = 2.0 * math.pi * f_hz
+    r, rs = np.asarray(r, float), np.asarray(r_smooth, float)
+    mu, i = np.linalg.eig(-((np.asarray(g, float) + 1j * omega * np.asarray(c, float)) @ (r + 1j * omega * np.asarray(l, float))))
+    i = i[:, np.argsort((1j * np.sqrt(mu.astype(complex))).imag)]
+    full, rough = (np.einsum("jk,jm,mk->k", i.conj(), x, i).real for x in (r, r - rs))
+    return [float(a / b) for a, b in zip(rough, full)]

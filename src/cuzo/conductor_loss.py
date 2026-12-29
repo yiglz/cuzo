@@ -32,21 +32,23 @@ This module computes R and L of a lossy call's line from the product's geometry,
   single line's Z = (P_half + jωW_half) / (2 i²). The pair's matrices R = [[(R_e + R_o)/2, (R_e − R_o)/2], …] and L
   alike;
 * the estimates: **E-C, the companion estimate, the product's**:
-  the level −1 companion of the level-0 mesh (`mesh.conductor.mesh_companion`), solved like level 0 (the same walls,
-  every mode): raw(X) = |X_0 − X_c| / |X_0| on the reported values; est(L) = F_L · raw(L); est(R) = F_R · the largest
-  raw(R) over the point, its two neighbours in the same mesh's list and every point of that list within a factor
-  `ENVELOPE_RATIO` of its frequency (DC alone; the high mesh's list starts with its own solve of the edge, the low
-  mesh's ends with an auxiliary edge) (`r_envelope`). `COMPANION_F` **F_R = 0.758, F_L = 0.588**, calibrated on 40
-  development cases at 12 frequency points from DC to 40 GHz (the 12-point grid below). A mesh whose companion cannot be
-  built (gmsh, or the bound on a conductor's largest angle), or which needed a retry, returns its points' values with
-  the estimates null and a warning. The companion's field angle refuses nothing: below 10° its points keep their
-  estimates and the call warns (`COMPANION_ANGLE_WARNING`), naming the angle. No floor is set; the estimates were
+  two level −1 companions of the level-0 mesh (`mesh.conductor.mesh_companion`, `mesh_even_companion`), solved like
+  level 0 (the same walls, every mode): raw(X) = the larger |X_0 − X_c| / |X_0| of the two on the reported values.
+  One alone can miss an error: contributions of opposite sign cancel in its difference, and the first leaves some cells
+  in a conductor's middle as they are. est(X) = F_X · the largest raw(X) over the point, its two neighbours in the same
+  mesh's list and every point of that list within a factor `ENVELOPE_RATIO` of its frequency (DC alone; the high mesh's
+  list starts with its own solve of the edge, the low mesh's ends with an auxiliary edge) (`r_envelope`), because the
+  difference can change sign, and so be small, at a single point. `COMPANION_F` **F_R = 0.758, F_L = 0.588**, calibrated
+  on 40 development cases at 12 frequency points from DC to 40 GHz (the 12-point grid below). A mesh one of whose
+  companions cannot be built (gmsh, or the bound on a conductor's largest angle), or which was accepted only at a retry
+  of other sizes, returns its points' values with the estimates null and a warning. A companion's field angle refuses
+  nothing: below 10° the points keep their estimates and the call warns (`COMPANION_ANGLE_WARNING`), naming the angle. No floor is set; the estimates were
   checked on unseen cases with companion angles 1.72 – 9.79° and largest field angles up to 169.1°, with few cases below
-  5° and at 10 GHz and above, none below 1.72°. One companion per mesh of the product's call; F-1: one per point. Level
+  5° and at 10 GHz and above, none below 1.72°. Two companions per mesh of the product's call; F-1: two per point. Level
   0 only.
   **Support**: where a point f of the product's call has no other point of its mesh's list at a factor 2 to 10/3 below
   it (f >= 2 MHz) or above it (2 f up to the mesh's design frequency), the missing points are added as auxiliary points
-  on the same mesh (`support_points`; flux-free, level 0 and companion, not reported) and enter R's envelope. None on
+  on the same mesh (`support_points`; flux-free, level 0 and companions, not reported) and enter the envelopes. None on
   the 12-point grid. When the time budget stops the call before a point's support is solved, a warning names the point.
   **E-R**, the residual estimate (`adapt.mqs_estimator`, raw, F_RL = 1) on the flux-free solve, and **E-2L**, the
   two-level estimate (the value at level L + 1 with est = |x_{L+1} − x_L| / (r − 1), r = 2), are kept for studies; the
@@ -60,7 +62,8 @@ from the real potentials. From Z every excitation w ∈ {e_k} ∪ {e_j ± e_k} g
 with ``weights``; for two traces e_1 − e_2 and e_1 + e_2 are named odd and even), so the walls' midpoint, half-gaps,
 the joint term and E-C's companion estimate with its envelope apply per mode unchanged; `matrices`,
 `matrix_estimates` and `matrix_truncation` take the entries back by X_jk = (X_{e_j+e_k} − X_{e_j−e_k}) / 2 and the
-pair's sum rule. E-R and the face shares are not defined there.
+pair's sum rule. The face shares (and the corner zones) of a mode are the losses of its combined solution Σ w_k·sol_k,
+wᵀQw / wᵀw with Q_jk = σ·area/12 · Re(w̄_jᵀ M w_k) per triangle. E-R is not defined there.
 
 **The return-width mark, on request** (``width_check``; off by default because of its time cost; off, every point reads
 `not_checked`): after the estimates, the product's call solves its points again, from the lowest upward, on the section
@@ -112,14 +115,14 @@ from threadpoolctl import threadpool_limits
 from cuzo.adapt.mqs_estimator import eta2, relative
 from cuzo.errors import InvalidInputError, NodeLimitError, UnsupportedStructureError
 from cuzo.fem.mqs import assemble, solve
-from cuzo.geometry.conductor import LineSection, check_thickness, conductivities, line_section
+from cuzo.geometry.conductor import LineSection, check_thickness, conductivities, general_section, line_section
 from cuzo.geometry.families import resolve
 from cuzo.geometry.loss import return_planes
 from cuzo.geometry.stackup import validate_stackup
 from cuzo.geometry.structure import validate_structure
 from cuzo.errors import MeshError
 from cuzo.mesh.conductor import (COMPANION_MIN_ANGLE_DEG, N_FAR, ConductorMesh, Design, design_for, design_union,
-                                      mesh_companion, mesh_section, refuse_above)
+                                      mesh_companion, mesh_even_companion, mesh_section, refuse_above, with_aids)
 
 logger = logging.getLogger(__name__)
 
@@ -137,22 +140,23 @@ BAND_EDGE_HZ = 1e8
 # below 1.1.
 WALL_SET_HZ = (0.0, 1e6, 1e8)
 TRUNC_FACTOR = 1.1
-# R's envelope takes every point of the same mesh's list within this frequency ratio: the largest ratio between
+# The envelope takes every point of the same mesh's list within this frequency ratio: the largest ratio between
 # neighbouring points of the 12-point grid (DC, 1, 3, 10, 30, 100, 300 MHz, 1, 3, 10, 20, 40 GHz) inside one mesh (3 to
 # 10), so on the grid the window is the two list neighbours; the tolerance is for points given as decimal numbers.
 ENVELOPE_RATIO = 10.0 / 3.0
 ENVELOPE_REL_TOL = 1e-9
-# Support of R's estimate: a point is asked for another point of its mesh's list at a factor SUPPORT_RATIO_MIN to
+# Support of the estimates: a point is asked for another point of its mesh's list at a factor SUPPORT_RATIO_MIN to
 # ENVELOPE_RATIO below and above it; both are the smallest and largest ratio between neighbouring points of the 12-point
 # grid inside one mesh. Below is not asked under 2 MHz: 1 MHz is the grid's lowest point.
 SUPPORT_RATIO_MIN = 2.0
 SUPPORT_LOWEST_HZ = 2e6
 ESTIMATORS = ("E-C", "E-R", "E-2L")
-# E-C's factors (est(L) = F_L · raw, est(R) = F_R · the raw's neighbour envelope), **calibrated** on 40 development
-# cases at the 12-point grid's points against finer meshes (F-1, levels 0–2, both walls): 1.1 (a design margin) × the
+# E-C's factors (est(X) = F_X · the raw's envelope), **calibrated** on the first companion's raw, L's without the
+# envelope, on 40 development cases at the 12-point grid's points against finer meshes (F-1, levels 0–2, both walls): 1.1 (a design margin) × the
 # largest error / raw over the comparisons of the quantity whose error is at least the reference's own uncertainty,
 # pooled over families, modes and bands. R: 0.6887 (a coupled surface microstrip, odd mode, 300 MHz); L: 0.5343 (a
-# single trapezoidal offset stripline, 300 MHz).
+# single trapezoidal offset stripline, 300 MHz). With the second companion and L's envelope the same rule on the same
+# cases needs 0.628 and 0.582: the factors stand.
 COMPANION_F = {"R": 0.7575811261249529, "L": 0.5877697274677075}
 # Whether COMPANION_F is calibrated for the estimate as it is now.
 COMPANION_CALIBRATED = True
@@ -161,7 +165,7 @@ COMPANION_CALIBRATED = True
 # uncertainty; a comparison whose error and raw estimate are both below 1e-9, round-off, sets none) against
 # finite-element R and L of six lines (single and coupled microstrip and stripline, rectangular and trapezoidal traces),
 # DC – 40 GHz (fitted), rounded up. R: 0.48248 (a single stripline, 300 kHz); L: 0.74997 (a coupled stripline, odd
-# mode, DC).
+# mode, DC). With the second companion and L's envelope the same rule needs 0.4823 and 0.734.
 ONE_MESH_F = {"R": 0.4825, "L": 0.750}
 ONE_MESH_CALIBRATED = True
 COMPANION_WARNING = ("conductor loss: the error estimate's coarse companion mesh could not be built ({why}); R and L of "
@@ -238,7 +242,8 @@ def conductor_layers(st, r) -> tuple[str, ...]:
     return (*((st.broadside_layer,) if r.family == "broadside_sl" else ()), *r.plane_ids)
 
 
-def prepare(stackup: dict, structure: dict) -> tuple[LineSection, tuple[float, ...]]:
+def prepare(stackup: dict, structure: dict, whole: bool = False) -> tuple[LineSection, tuple[float, ...]]:
+    """The line's section and the call's frequencies. ``whole``: a symmetric pair drawn whole, as a general line."""
     st = validate_structure(structure)
     if not st.frequencies_hz:
         raise InvalidInputError("structure.solve.frequencies_hz", "conductor loss needs a lossy request")
@@ -247,7 +252,8 @@ def prepare(stackup: dict, structure: dict) -> tuple[LineSection, tuple[float, .
     planes = return_planes(st, r, layers)
     sig = conductivities(stackup, st.signal_layer, conductor_layers(st, r))
     check_thickness(stackup, (st.signal_layer, *conductor_layers(st, r)))
-    return line_section(r, planes, sig, st.signal_layer, _UM), tuple(st.frequencies_hz)
+    draw = general_section if whole else line_section
+    return draw(r, planes, sig, st.signal_layer, _UM), tuple(st.frequencies_hz)
 
 
 def prepare_wide(stackup: dict, structure: dict, factor: float = WIDTH_FACTOR) -> LineSection:
@@ -393,10 +399,11 @@ def solve_point(ls: LineSection, mesh: ConductorMesh, asm, f_hz: float, specs: l
     return out
 
 
-def general_matrices(ls: LineSection, asm, omega: float, dirichlet: np.ndarray | None, corner: int
-                     ) -> tuple[np.ndarray, np.ndarray, float]:
-    """A general line's R and L (n × n, per unit length) under one box condition from its n unit-current solves, and
-    the largest indicator of the solves."""
+def general_matrices(ls: LineSection, asm, omega: float, dirichlet: np.ndarray | None, corner: int,
+                     faces: dict | None = None) -> tuple[np.ndarray, np.ndarray, float, dict[str, np.ndarray]]:
+    """A general line's R and L (n × n, per unit length) under one box condition from its n unit-current solves, the
+    largest indicator of the solves and, with ``faces`` (`face_geometry`), the losses per face "P" and per corner zone
+    "Z" as bilinear forms (faces × n × n; `_bilinear_losses`)."""
     n = ls.n
     sols = []
     for k in range(n):
@@ -414,21 +421,26 @@ def general_matrices(ls: LineSection, asm, omega: float, dirichlet: np.ndarray |
         r = z.real
         l = a @ (asm.K @ a.T)
         l = 0.5 * (l + l.T)
-    return r, l, max(s.indicator for s in sols)
+    shares = {}
+    if faces is not None:
+        q = _bilinear_losses(asm, faces, sols, omega)
+        shares["P"] = np.array([[np.bincount(faces["eface"], q[:, j, k], faces["n"]) for k in range(n)]
+                                for j in range(n)]).transpose(2, 0, 1)
+        if faces.get("zones") is not None:
+            shares["Z"] = np.array([q[m].sum(axis=0) for m in faces["zones"]])
+    return r, l, max(s.indicator for s in sols), shares
 
 
 def _solve_general(ls: LineSection, mesh, asm, omega: float, specs: list[ModeSpec], walls: tuple[str, ...],
                    faces: dict | None, corner: int, t0: float) -> dict:
     """`solve_point` of a general line: the unit-current solves per wall, then every excitation mode from R and L."""
-    if faces is not None:
-        raise UnsupportedStructureError("conductor loss: the face shares of a general line are not supported")
-    per_wall = {wall: general_matrices(ls, asm, omega, mesh.box_nodes if wall == "dirichlet" else None, corner)
+    per_wall = {wall: general_matrices(ls, asm, omega, mesh.box_nodes if wall == "dirichlet" else None, corner, faces)
                 for wall in walls}
     out = {}
     for sp_ in specs:
         w = np.array(sp_.weights)
         vals = {wall: {"R": float(w @ r @ w / (w @ w)), "L": float(w @ l @ w / (w @ w)), "indicator": ind}
-                for wall, (r, l, ind) in per_wall.items()}
+                for wall, (r, l, ind, _) in per_wall.items()}
         n, d = vals["neumann"], vals.get("dirichlet")
         two = d is not None
         gap = {k: abs(n[k] - d[k]) / (n[k] + d[k]) if two else None for k in ("R", "L")}
@@ -439,6 +451,8 @@ def _solve_general(ls: LineSection, mesh, asm, omega: float, specs: list[ModeSpe
             "R_dirichlet": d["R"] if two else None, "L_dirichlet": d["L"] if two else None,
             "indicator": max(n["indicator"], d["indicator"]) if two else n["indicator"],
             "est_R_ER": None, "est_L_ER": None,
+            **{key: np.mean([np.einsum("ijk,j,k->i", v[3][key], w, w) / (w @ w) for v in per_wall.values()],
+                            axis=0).tolist() for key in next(iter(per_wall.values()))[3]},
         }
     out["_solve_s"] = time.perf_counter() - t0
     out["_er_s"] = 0.0
@@ -530,6 +544,23 @@ def _element_losses(asm, geo: dict, sol, omega: float) -> np.ndarray:
     return asm.sigma_el[cw] * asm.area[cw] / 12 * np.real(np.einsum("ei,eij,ej->e", np.conj(wv), me, wv))
 
 
+def _bilinear_losses(asm, geo: dict, sols: list, omega: float) -> np.ndarray:
+    """`_element_losses` of every real combination Σ w_k·sols_k as a form: per conductor triangle the symmetric n × n
+    matrix Q with loss wᵀQw, Q_jk = σ·area/12 · Re(w̄_jᵀ M w_k)."""
+    cw = geo["cw"]
+    reg = asm.region[cw]
+    wv = np.empty((len(sols), len(cw), 3), dtype=complex)
+    for i, sol in enumerate(sols):
+        lut = np.zeros(int(reg.max()) + 1, dtype=complex)
+        for k, u in sol.U.items():
+            if 0 <= k < len(lut):
+                lut[k] = u
+        wv[i] = -1j * omega * sol.A[asm.t[cw]] + lut[reg][:, None]
+    mw = wv + wv.sum(axis=2, keepdims=True)  # M·w with M = 1 + I
+    q = np.real(np.einsum("jei,kei->ejk", np.conj(wv), mw))
+    return (asm.sigma_el[cw] * asm.area[cw] / 12)[:, None, None] * q
+
+
 def face_losses(asm, geo: dict, sol, omega: float, i2: float) -> np.ndarray:
     """Per face, the ohmic loss of its conductor triangles per unit drive (W/m per A², as R) (`_element_losses`)."""
     return np.bincount(geo["eface"], _element_losses(asm, geo, sol, omega) / i2, geo["n"])
@@ -549,11 +580,12 @@ def section_corners(sec, faces: list[dict]) -> list[dict]:
     ("cond"), the vertex (m, "xy"), the two faces' indices in ``faces`` ("faces") and kinds ("cls"), the interior angle
     θ (degrees; atan2(|u × v|, u · v), u and v along the two faces away from the vertex), and a name: "bottom" or "top"
     (the vertex below or above the trace's centre; the section draws the first reference plane below the trace) with
-    "outer" for the trace's corner farthest from the axis and "inner" for the other (a conductor index is prefixed when
-    the section draws more than one signal trace). By position and faces, not by the faces' kinds (at a 45° side the
-    kind is "trace_top" or "trace_bottom")."""
+    "outer" for the trace's corner farthest from the axis and "inner" for the other. A whole section names them by
+    trace and side, "line_1_bottom_left" …, and the grounds' "ground_left_bottom_gap" …. By position and faces, not by
+    the faces' kinds (at a 45° side the kind is "trace_top" or "trace_bottom")."""
     out = []
     sig = [q for q in sec.conductors if q.signal]
+    whole = not sec.symmetric
     for q in sig:
         v = np.asarray(q.vertices, dtype=float)
         yc = float(np.mean(v[:, 1]))
@@ -573,8 +605,11 @@ def section_corners(sec, faces: list[dict]) -> list[dict]:
                 here.append({"cond": int(q.index), "xy": [float(v[k][0]), float(v[k][1])], "faces": [ia, ib], "cls": cls,
                              "angle_deg": ang, "bt": "bottom" if v[k][1] < yc else "top"})
         for bt in ("bottom", "top"):
-            cs = sorted((c for c in here if c["bt"] == bt), key=lambda c: abs(c["xy"][0]))
+            cs = sorted((c for c in here if c["bt"] == bt), key=lambda c: c["xy"][0] if whole else abs(c["xy"][0]))
             for j, c in enumerate(cs):
+                if whole:
+                    c["name"] = f"line_{c['cond'] + 1}_{bt}_{'left' if j == 0 else 'right'}"
+                    continue
                 c["name"] = f"{bt}_{'outer' if j == len(cs) - 1 else 'inner' if j == 0 else f'middle{j}'}"
                 if len(sig) > 1:
                     c["name"] = f"c{c['cond']}_{c['name']}"
@@ -594,7 +629,8 @@ def section_corners(sec, faces: list[dict]) -> list[dict]:
                 u, w = v[km] - v[k], v[(k + 1) % 4] - v[k]
                 ang = math.degrees(math.atan2(abs(u[0] * w[1] - u[1] * w[0]), u[0] * w[0] + u[1] * w[1]))
                 ia, ib = idx[km], idx[k]
-                out.append({"name": f"ground_{'bottom' if v[k][1] < yc else 'top'}_gap", "cond": int(q.index),
+                side = ("left_" if v[k][0] < min(p[0] for s in sig for p in s.vertices) else "right_") if whole else ""
+                out.append({"name": f"ground_{side}{'bottom' if v[k][1] < yc else 'top'}_gap", "cond": int(q.index),
                             "xy": [float(v[k][0]), float(v[k][1])], "faces": [ia, ib],
                             "cls": [faces[ia]["cls"], faces[ib]["cls"]], "angle_deg": ang})
     return out
@@ -752,6 +788,32 @@ class _WideNodes(Exception):
     that cannot be used; never raised out of `analyze_conductor`."""
 
 
+def _above_limit(level: int, nodes: int, limit: int) -> InvalidInputError:
+    return InvalidInputError("settings.budget.max_nodes",
+                             f"the conductor mesh at level {level} has {nodes} nodes, above the node limit {limit}")
+
+
+def _mesh_within(sec, design: Design, level: int, limit: int) -> ConductorMesh:
+    """`mesh_section`, its second attempt only within the node ``limit``: when that mesh, or its structured nodes alone, are
+    above it, the retries of other sizes follow, whose coarser mesh may be within it. When they fail too, the error is
+    the node limit's, with the second attempt's node count, since a higher limit lets the call go on."""
+    over = None
+    try:
+        refuse_above(with_aids(sec, design), design, level, limit)
+    except InvalidInputError as exc:
+        over, sec = exc, replace(sec, aids=False)
+    try:
+        m = mesh_section(sec, design, level)
+        if m.aided is not None and len(m.p) > limit:
+            over = _above_limit(level, len(m.p), limit)
+            m = mesh_section(replace(sec, aids=False), design, level)
+    except MeshError as exc:
+        if over is None or exc.stage != "quality":
+            raise
+        raise over from exc
+    return m
+
+
 def _why(exc: Exception) -> str:
     """The reason a widened mesh is not available, for the width checks' warnings."""
     return exc.gmsh_message if isinstance(exc, MeshError) else str(exc)
@@ -846,37 +908,38 @@ def distance_envelope(freqs: list[float], raw: list[float]) -> list[float]:
 
 
 def r_envelope(freqs: list[float], raw: list[float]) -> list[float]:
-    """R's envelope: the larger of the neighbours' and the distance's, so never below the first;
+    """The envelope of R's or L's raw: the larger of the neighbours' and the distance's, so never below the first;
     on the 12-point grid the two are the same."""
     return [max(a, b) for a, b in zip(neighbour_envelope(freqs, raw), distance_envelope(freqs, raw), strict=True)]
 
 
 def _product_estimates(points: list[dict], mesh_of: list[str], edge: float | None, low_edge: dict | None,
                        high_edge: dict | None, no_est: set[str], support: dict, factors: dict | None = None) -> None:
-    """E-C's estimates of the product's call, written into the points' modes: est(L) = F_L · raw_L; est(R) = F_R · the
-    envelope of raw_R, per mode and within one mesh's list: the low mesh's points, with an auxiliary edge (``low_edge``)
+    """E-C's estimates of the product's call, written into the points' modes: est(X) = F_X · the
+    envelope of raw_X, per mode and within one mesh's list: the low mesh's points, with an auxiliary edge (``low_edge``)
     as the last; the high mesh's own solve of the edge (``high_edge``) and its points; on both the auxiliary support
-    points (``support`` {mesh: {f: {mode: raw_R}}}). ``mesh_of`` each point's mesh ("low" or "full"); ``no_est`` the
-    meshes without estimates; ``factors`` F_R and F_L (None: `COMPANION_F`)."""
+    points (``support`` {"R" or "L": {mesh: {f: {mode: raw}}}}). ``mesh_of`` each point's mesh ("low" or "full");
+    ``no_est`` the meshes without estimates; ``factors`` F_R and F_L (None: `COMPANION_F`)."""
     f_x = COMPANION_F if factors is None else factors
     for mesh in ("low", "full"):
         pts = [p for p, name in zip(points, mesh_of, strict=True) if name == mesh]
         for m in (pts[0]["modes"] if pts else ()):
             if mesh in no_est:
                 for p in pts:
-                    p["modes"][m].update(est_R=None, est_L=None, env_R=None)
+                    p["modes"][m].update(est_R=None, est_L=None, env_R=None, env_L=None)
                 continue
-            raw = {p["f_hz"]: p["modes"][m]["raw_R"] for p in pts}
-            if mesh == "full" and edge is not None and high_edge is not None:
-                raw[edge] = high_edge[m]["raw_R"]
-            if mesh == "low" and low_edge is not None:
-                raw[edge] = low_edge[m]["raw_R"]
-            raw.update({f: v[m] for f, v in support.get(mesh, {}).items()})
-            fs = sorted(raw)
-            env = dict(zip(fs, r_envelope(fs, [raw[f] for f in fs]), strict=True))
-            for p in pts:
-                q, e = p["modes"][m], env[p["f_hz"]]
-                q.update(env_R=e, est_R=f_x["R"] * e, est_L=f_x["L"] * q["raw_L"])
+            for x in ("R", "L"):
+                raw = {p["f_hz"]: p["modes"][m][f"raw_{x}"] for p in pts}
+                if mesh == "full" and edge is not None and high_edge is not None:
+                    raw[edge] = high_edge[m][f"raw_{x}"]
+                if mesh == "low" and low_edge is not None:
+                    raw[edge] = low_edge[m][f"raw_{x}"]
+                raw.update({f: v[m] for f, v in support[x].get(mesh, {}).items()})
+                fs = sorted(raw)
+                env = dict(zip(fs, r_envelope(fs, [raw[f] for f in fs]), strict=True))
+                for p in pts:
+                    e = env[p["f_hz"]]
+                    p["modes"][m].update({f"env_{x}": e, f"est_{x}": f_x[x] * e})
 
 
 def _unsupported(points: list[dict], mesh_of: list[str], freqs: tuple[float, ...], edge: float | None, low_edge: dict | None,
@@ -921,7 +984,7 @@ def _analyze(stackup: dict, structure: dict, axis: str, estimator: str, level: i
 
 
 def conductor_steps(stackup: dict, structure: dict, *, max_nodes: int | None = None, width_check: bool = False,
-                    corner_radii: dict | None = None):
+                    corner_radii: dict | None = None, section: LineSection | None = None):
     """The product's conductor call (F-2, E-C, level 0, the face shares on) as a generator (the rough path's sections
     interleaved by frequency): each `next` solves one step of the point loop (a call point or an auxiliary point, in
     frequency order) and yields ``(f_hz, kind)``; sending a number instead stops the loop there as a time budget of that
@@ -931,20 +994,23 @@ def conductor_steps(stackup: dict, structure: dict, *, max_nodes: int | None = N
     internal): {frozenset of a corner's two face indices (`section_faces` order): zone radius (m)}; each signal-trace
     corner (`section_corners`) whose two faces are a key is zoned, and the result then carries "corners"
     (`section_corners`' entries of the zoned corners, with "radius_m") and per point and mode "Z" in their order; None
-    (the default): none."""
+    (the default): none. ``section``: the section to solve in place of the inputs' own (a general line's displaced
+    section)."""
     if max_nodes is not None and (isinstance(max_nodes, bool) or not isinstance(max_nodes, int) or max_nodes <= 0):
         raise InvalidInputError("settings.budget.max_nodes", "must be a positive integer")
     if not isinstance(width_check, bool):
         raise InvalidInputError("settings.width_check", "must be true or false")
     return _steps(stackup, structure, "F-2", "E-C", 0, NODE_CEILING if max_nodes is None else max_nodes, None,
-                  width_check, True, corner_radii)
+                  width_check, True, corner_radii, section=section)
 
 
 def _steps(stackup: dict, structure: dict, axis: str, estimator: str, level: int, limit: int,
            time_s: float | None, width_check: bool = False, face_shares: bool = False, corner_radii: dict | None = None,
-           one_mesh: bool = False):
+           one_mesh: bool = False, section: LineSection | None = None):
     t0 = time.perf_counter()
     ls, freqs = prepare(stackup, structure)
+    if section is not None:
+        ls = section
     faces = section_faces(ls.section) if face_shares else None
     zoned, all_corners, all_radii = None, [], []
     if faces is not None and corner_radii:  # every corner takes part in "nearest"; the keyed ones are zoned
@@ -988,11 +1054,9 @@ def _steps(stackup: dict, structure: dict, axis: str, estimator: str, level: int
                 raise NodeLimitError(f"the conductor mesh at level {lev} is projected at {projected} nodes (4 × the "
                                      f"{len(lower[0].p)} of level {lev - 1}), above the node limit {limit}", projected)
             refuse_above(ls.section, design_of(key), lev, limit)
-            m = mesh_section(ls.section, design_of(key), lev)
+            m = _mesh_within(ls.section, design_of(key), lev, limit)
             if len(m.p) > limit:
-                raise InvalidInputError("settings.budget.max_nodes",
-                                        f"the conductor mesh at level {lev} has {len(m.p)} nodes, above the node limit "
-                                        f"{limit}")
+                raise _above_limit(lev, len(m.p), limit)
             meshes[k] = (m, assemble(m.p, m.t, m.region, ls.sigma))
             mesh_s += m.mesh_s
         return meshes[k]
@@ -1002,40 +1066,44 @@ def _steps(stackup: dict, structure: dict, axis: str, estimator: str, level: int
     retried: set = set()
 
     def companion_for(key):
-        """E-C's companion of this design (mesh and assembly), or None when it cannot be built (a warning)."""
+        """E-C's companions of this design ([(mesh, assembly)], two, or one where both have the same lists), or None when
+        one cannot be built (a warning)."""
         nonlocal mesh_s
         if key not in companions:
             try:
-                c = mesh_companion(ls.section, design_of(key))
+                sec, d = mesh_for(key, level)[0].aided or ls.section, design_of(key)
+                cs = [c for c in (mesh_companion(sec, d), mesh_even_companion(sec, d)) if c is not None]
             except MeshError as exc:
                 if exc.stage == "conductor":  # an inconsistent piece assignment is an error, never a missing estimate
                     raise
                 companions[key] = None
                 warnings.append(COMPANION_WARNING.format(why=exc.gmsh_message))
             else:
-                companions[key] = (c, assemble(c.p, c.t, c.region, ls.sigma))
-                mesh_s += c.mesh_s
-                if c.min_angle_field_deg < COMPANION_MIN_ANGLE_DEG:  # used, with a warning
-                    warnings.append(COMPANION_ANGLE_WARNING.format(angle=c.min_angle_field_deg,
+                companions[key] = [(c, assemble(c.p, c.t, c.region, ls.sigma)) for c in cs]
+                mesh_s += sum(c.mesh_s for c in cs)
+                angle = min(c.min_angle_field_deg for c in cs)
+                if angle < COMPANION_MIN_ANGLE_DEG:  # used, with a warning
+                    warnings.append(COMPANION_ANGLE_WARNING.format(angle=angle,
                                                                    bound=COMPANION_MIN_ANGLE_DEG))
         return companions[key]
 
     def no_estimate(key) -> bool:
-        """The mesh's points carry no estimates: its companion is missing, or its level-0 mesh was accepted at a retry
-        (a retried mesh's estimate was about a factor 2 low; a warning, once per mesh)."""
-        if mesh_for(key, level)[0].attempts > 1 and key not in retried:
+        """The mesh's points carry no estimates: its companion is missing, or its level-0 mesh was accepted at a retry of
+        other sizes (such a mesh's estimate was about a factor 2 low; a warning, once per mesh)."""
+        m = mesh_for(key, level)[0]
+        if m.attempts > 1 and m.aided is None and key not in retried:
             retried.add(key)
             warnings.append(RETRY_WARNING)
         return companion_for(key) is None or key in retried
 
     def solve_e_c(key, f: float, walls: tuple[str, ...], x: dict) -> dict:
-        """Per mode the raw differences |x_0 − x_c| / |x_0| of R and L (None without a companion)."""
+        """Per mode the raw differences |x_0 − x_c| / |x_0| of R and L, the larger over the companions (None without)."""
         ca = companion_for(key)
         if ca is None:
             return {s.name: {"raw_R": None, "raw_L": None} for s in specs}
-        c = solve_point(ls, ca[0], ca[1], f, specs, with_er=False, walls=walls)
-        return {s.name: {f"raw_{k}": abs(x[s.name][k] - c[s.name][k]) / abs(x[s.name][k]) for k in ("R", "L")}
-                for s in specs}
+        cs = [solve_point(ls, m, a, f, specs, with_er=False, walls=walls) for m, a in ca]
+        return {s.name: {f"raw_{k}": max(abs(x[s.name][k] - c[s.name][k]) / abs(x[s.name][k]) for c in cs)
+                         for k in ("R", "L")} for s in specs}
 
     def flux_free(key, f: float, x: dict) -> dict:
         """An auxiliary point by the flux-free wall: per mode its values (of the level-0 solve ``x``) and raws."""
@@ -1061,7 +1129,7 @@ def _steps(stackup: dict, structure: dict, axis: str, estimator: str, level: int
     high_edge: dict | None = None
     low_edge: dict | None = None  # of an auxiliary edge only
     aux_gaps: dict = {}
-    support: dict = {}  # {mesh: {f: {mode: raw_R}}} of the support points solved
+    support: dict = {"R": {}, "L": {}}  # {mesh: {f: {mode: raw}}} of the support points solved
     aux_s = 0.0
     stopped = False
     budget_s = time_s  # the budget a stop's warnings name (a stop sent to the steps names its own)
@@ -1099,7 +1167,8 @@ def _steps(stackup: dict, structure: dict, axis: str, estimator: str, level: int
                 low_edge, high_edge = flux_free("low", f, x), edge_on_high()
             if supports:
                 raws = flux_free(key, f, x)
-                support.setdefault(kind, {})[f] = {n: v["raw_R"] for n, v in raws.items()}
+                for k in ("R", "L"):
+                    support[k].setdefault(kind, {})[f] = {n: v[f"raw_{k}"] for n, v in raws.items()}
             aux_s += time.perf_counter() - tp
             continue
         key = f if axis == "F-1" else "low" if edge is not None and f <= edge else None
@@ -1139,7 +1208,7 @@ def _steps(stackup: dict, structure: dict, axis: str, estimator: str, level: int
         _product_estimates(points, mesh_of, edge, low_edge, high_edge, no_est, support,
                            ONE_MESH_F if one_mesh else None)
         if stopped:
-            names = _unsupported(points, mesh_of, freqs, edge, low_edge, high_edge, support)
+            names = _unsupported(points, mesh_of, freqs, edge, low_edge, high_edge, support["R"])
             if names:
                 warnings.append(SUPPORT_WARNING.format(budget=budget_s, points=", ".join(f"{f:g}" for f in names)))
         if wall_set is not None:
@@ -1159,9 +1228,11 @@ def _steps(stackup: dict, structure: dict, axis: str, estimator: str, level: int
                     ls2 = prepare_wide(stackup, structure)
                 d = design_all(ls2, (mesh_top(freqs),)) if key is None else design_all(ls2, (edge,))
                 try:
-                    m = mesh_section(ls2.section, d, level)
-                except MeshError:
+                    m = _mesh_within(ls2.section, d, level, limit)
+                except (MeshError, InvalidInputError) as exc:
                     width_mesh_s += time.perf_counter() - tm
+                    if isinstance(exc, InvalidInputError):  # above the node limit: a mesh that cannot be used
+                        raise _WideNodes(exc.reason) from exc
                     raise
                 if len(m.p) > limit:  # read as a mesh that cannot be used
                     width_mesh_s += time.perf_counter() - tm
@@ -1203,8 +1274,7 @@ def _steps(stackup: dict, structure: dict, axis: str, estimator: str, level: int
                     xw, xx = q[k], x2[s.name][k]
                     change = abs(xx - xw) / abs(xw)
                     # The 2W solve at level 0 only, without a companion, est_2W taken as est_W, because the W and 2W
-                    # meshes follow the same design rules; none when the 2W mesh needed a retry (meshed coarser or finer
-                    # than designed)
+                    # meshes follow the same design rules; none when the 2W mesh was not accepted at its first attempt
                     e2 = None if retried2 else q[f"est_{k}"]
                     marks[k.lower()] = width_marks(change, q[f"est_{k}"], e2)
                     changes[k.lower()] = change
@@ -1228,9 +1298,11 @@ def _steps(stackup: dict, structure: dict, axis: str, estimator: str, level: int
                 tm = time.perf_counter()
                 d = design_all(ls3, (mesh_top(freqs),)) if key is None else design_all(ls3, (edge,))
                 try:
-                    m = mesh_section(ls3.section, d, level)
-                except MeshError:
+                    m = _mesh_within(ls3.section, d, level, limit)
+                except (MeshError, InvalidInputError) as exc:
                     gw_mesh_s += time.perf_counter() - tm
+                    if isinstance(exc, InvalidInputError):  # above the node limit: a mesh that cannot be used
+                        raise _WideNodes(exc.reason) from exc
                     raise
                 if len(m.p) > limit:  # read as a mesh that cannot be used
                     gw_mesh_s += time.perf_counter() - tm
@@ -1300,12 +1372,11 @@ def _steps(stackup: dict, structure: dict, axis: str, estimator: str, level: int
                 "layers": m.layers, "mesh_s": m.mesh_s, "attempts": m.attempts}
             for k, (m, _) in meshes.items()}
     for k, ca in companions.items():
-        if ca is not None:
-            c = ca[0]
-            info[(k, "companion")] = {"nodes": len(c.p), "triangles": len(c.t),
-                                      "min_angle_field_deg": c.min_angle_field_deg, "max_angle_deg": c.max_angle_deg,
-                                      "triangles_per_conductor": c.triangles_per_conductor, "layers": c.layers,
-                                      "mesh_s": c.mesh_s, "attempts": c.attempts}
+        for name, (c, _) in zip(("companion", "even companion"), ca or ()):
+            info[(k, name)] = {"nodes": len(c.p), "triangles": len(c.t),
+                               "min_angle_field_deg": c.min_angle_field_deg, "max_angle_deg": c.max_angle_deg,
+                               "triangles_per_conductor": c.triangles_per_conductor, "layers": c.layers,
+                               "mesh_s": c.mesh_s, "attempts": c.attempts}
     for m, _ in meshes.values():
         warnings += m.warnings
     logger.debug("analyze_conductor: %d points, %s, %s, %.3f s", len(points), axis, estimator, time.perf_counter() - t0)
@@ -1320,5 +1391,6 @@ def _steps(stackup: dict, structure: dict, axis: str, estimator: str, level: int
             **({"ground_width_s": gw_mesh_s + gw_s, "ground_width_mesh_s": gw_mesh_s, "ground_width_meshes": gw_meshes}
                if coplanar else {}),
             **({"auxiliary": {"frequencies_hz": list(aux), "half_gaps": aux_gaps, "wall_s": aux_s,
-                              **({"support_hz": {k: list(v) for k, v in sup.items()}, "support_raw_R": support} if sup else {})}}
+                              **({"support_hz": {k: list(v) for k, v in sup.items()}, "support_raw_R": support["R"],
+                                  "support_raw_L": support["L"]} if sup else {})}}
                if aux or sup else {})}

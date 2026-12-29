@@ -16,7 +16,7 @@ _OPTIONAL = {"family", "coupled", "w_top", "etch", "s", "g", "w_gnd", "reference
              "tolerances", "return_planes", "broadside_layer", "w2", "broadside_offset", "widths", "gaps"}
 # Lossy mode: the most frequency points one call accepts.
 MAX_FREQUENCIES = 1000
-TOLERANCE_KEYS = ("w", "t", "h", "h_top", "s", "er", "er_below", "er_above",  # the base parameters
+TOLERANCE_KEYS = ("w", "w2", "t", "t2", "h", "h_mid", "h_top", "s", "er", "er_below", "er_above",  # the base parameters
                   "etch",  # the etch factor of a trapezoid
                   "g", "w_gnd",  # cpw / gcpw (w_gnd: a finite gcpw ground only)
                   # the mask, the cover and the slabs: `layers` is {id: {thickness, er}},

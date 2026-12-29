@@ -351,6 +351,9 @@ def _ms_slabs(g: MicrostripSI, y_top: float) -> list[tuple[float, float, float, 
             for y0, y1, er, _ in _merge_named(named, g.split)]
 
 
+MEET_REL = 1e-9  # two faces nearer than this share of the section's size meet (the mesher rounds at 1e-12 of it)
+
+
 @dataclass(frozen=True)
 class MaskSI:
     """Conformal mask thicknesses in metres (families.Mask)."""
@@ -403,6 +406,10 @@ def _clip_right(shape: Rect | Polygon) -> Rect | Polygon | None:
     return Polygon(tuple(out)) if area != 0 else None
 
 
+def _right_end(shape: Rect | Polygon) -> float:
+    return shape.x1 if isinstance(shape, Rect) else max(x for x, _ in shape.points)
+
+
 def _top_corners(g: MicrostripSI, x0: float, coating: Polygon | None) -> tuple[float, float]:
     """x of the left and right outer top corners of the trace at x0 with its coating: the ends of
     the coating's top edge (its apex when the coating is a triangle), or the trace's own top corners without a
@@ -432,10 +439,11 @@ def _mask_pieces(g: MicrostripSI, x: float, half: bool) -> tuple[Dielectric, ...
     left, right = corners[0][0], corners[-1][1]
     if m.on_substrate > 0:
         shapes += [Rect(-x, h, left, h + m.on_substrate), Rect(right, h, x, h + m.on_substrate)]
-    if g.s is not None and m.between_traces > 0:  # each gap
-        shapes += [Rect(a[1], h, b[0], h + m.between_traces) for a, b in zip(corners, corners[1:]) if a[1] < b[0]]
-    if half:
-        shapes = [c for c in (_clip_right(sh) for sh in shapes) if c is not None]
+    meet = MEET_REL * max(m.on_side, h)
+    if g.s is not None and m.between_traces > 0:  # each gap; facing coatings that meet up to rounding leave none
+        shapes += [Rect(a[1], h, b[0], h + m.between_traces) for a, b in zip(corners, corners[1:]) if b[0] - a[1] > meet]
+    if half:  # nothing of the left trace's coating that ends at x = 0 up to rounding
+        shapes = [c for c in (_clip_right(sh) for sh in shapes) if c is not None and _right_end(c) > meet]
     return tuple(Dielectric(sh, m.er, overlay=True, thin_gap=True) for sh in shapes)  # a thin layer (thin_gap)
 
 

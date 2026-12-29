@@ -31,14 +31,16 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import numpy as np
+import scipy.sparse as sp
 from scipy.constants import epsilon_0
 
 from cuzo.adapt.estimator import geometry_indicators, residual_geometry, residual_indicators
 from cuzo.adapt.refine import dorfler_mark, refine
+from cuzo.adapt.truncation import WallBracket
 from cuzo.errors import InvalidInputError
 from cuzo.extract.capacitance import maxwell_matrix
 from cuzo.fem.elements import p2_stiffness_geometry
-from cuzo.fem.solve import unit_potentials
+from cuzo.fem.solve import unit_potentials_each
 from cuzo.fem.space import function_space, stiffness_matrix
 from cuzo.mesh.base import Mesh, MeshSettings, Problem2D
 from cuzo.mesh.gmsh_backend import GmshMesher, MeshCache
@@ -69,6 +71,12 @@ class AdaptSettings:
     time_s: float | None = None
     reserve_solves: float = 0.0  # time kept for extra solves on the final mesh, in units of a level's solve time
     trunc_fraction: float = 1.0  # stop as 'domain too small' when truncation alone reaches this × err_tol
+    # On a mesh of at least ``large_nodes`` nodes (None: never) mark with ``large_theta`` and bisect the marked elements
+    # ``large_bisections`` times: where most of the error sits in a few elements of a large mesh, a level costs the
+    # whole mesh's solve and θ refines only those few, so fewer levels reach the tolerance.
+    large_nodes: int | None = None
+    large_theta: float = 0.6
+    large_bisections: int = 1
 
 
 @dataclass
@@ -93,6 +101,8 @@ class Level:
     trunc_source: str = "half-gap"  # which truncation estimate ``trunc`` holds
     rel_trunc: dict[str, tuple[float, float]] | None = None  # per mode: (δC/C, δC0/C0), truncation part
     rel_trunc_halfgap: dict[str, tuple[float, float]] | None = None  # the half-gap's, kept when a hook replaces it
+    # stiffness matrices (εr, εr = 1) for the bracket; the loop takes them off the level at once
+    matrices: list[sp.csc_matrix] | None = field(default=None, repr=False)
 
     @property
     def rel_total(self) -> dict[str, tuple[float, float]]:
@@ -146,7 +156,7 @@ def _estimates(rel: dict[str, tuple[float, float]]) -> dict[str, float]:
         return {k: v for name, (r, r0) in rel.items() for k, v in ((f"z_{name}", 0.5 * (r + r0)), (f"eps_eff_{name}", r + r0))}
     (ro, r0o), (re, r0e) = rel["odd"], rel["even"]
     eps_o, eps_e = ro + r0o, re + r0e
-    return {"z_odd": 0.5 * (ro + r0o), "z_even": 0.5 * (re + r0e), "z_diff": 0.5 * (ro + r0o),
+    return {"z_odd": 0.5 * (ro + r0o), "z_even": 0.5 * (re + r0e), "z_diff": 0.5 * (ro + r0o), "z_comm": 0.5 * (re + r0e),
             "eps_eff_odd": eps_o, "eps_eff_even": eps_e,
             "delay_odd_s_per_m": 0.5 * eps_o, "delay_odd_ps_per_mm": 0.5 * eps_o,
             "delay_even_s_per_m": 0.5 * eps_e, "delay_even_ps_per_mm": 0.5 * eps_e}
@@ -163,9 +173,10 @@ def _level(mesh: Mesh, er: np.ndarray, s: AdaptSettings) -> tuple[Level, np.ndar
     # κ-free P2 element geometry, once per level for both problems (bit-identical).
     elem_geo = p2_stiffness_geometry(space.nodes[: space.n_vertices], space.vertices) if space.order == 2 else None
     per_problem = []  # for εr, then εr = 1
-    for kappa in (epsilon_0 * er, epsilon_0 * np.ones_like(er)):
-        k = stiffness_matrix(space, kappa, elem_geo)
-        _, phi = unit_potentials(k, space.dirichlet)
+    kappas = (epsilon_0 * er, epsilon_0 * np.ones_like(er))
+    ks = [stiffness_matrix(space, kappa, elem_geo) for kappa in kappas]
+    _, phis = unit_potentials_each(ks, space.dirichlet)  # one sparsity pattern: the second takes the first's ordering
+    for kappa, k, phi in zip(kappas, ks, phis):
         c = maxwell_matrix(k, phi)
         modes = {}
         for name, w in MODES[c.shape[0]]:
@@ -180,7 +191,7 @@ def _level(mesh: Mesh, er: np.ndarray, s: AdaptSettings) -> tuple[Level, np.ndar
     marker = sum(m_c[name][0] + m_c0[name][0] for name in m_c)  # relative contributions, all modes
     first = next(iter(m_c))
     lvl = Level(len(mesh.nodes), len(space.nodes), c, c0, m_c[first][1], m_c0[first][1], _estimates(rel), 0.0,
-                time.perf_counter() - t0, m_c[first][2], m_c0[first][2], rel_disc=rel)
+                time.perf_counter() - t0, m_c[first][2], m_c0[first][2], rel_disc=rel, matrices=ks)
     return lvl, marker
 
 
@@ -211,12 +222,21 @@ def apply_bracket(level: Level, c_walls: np.ndarray, c0_walls: np.ndarray) -> No
     level.est = {k: level.est_disc[k] + level.trunc[k] for k in level.est_disc}
 
 
-def evaluate_fixed(mesh: Mesh, problem: Problem2D, s: AdaptSettings,
-                   bracket: Callable[[Mesh], tuple[np.ndarray, np.ndarray]]) -> Level:
+Bracket = Callable[[Mesh], tuple[np.ndarray, np.ndarray]]
+
+
+def _bracket(level: Level, mesh: Mesh, bracket: Bracket, ks: list[sp.csc_matrix]) -> None:
+    """Bracket ``level`` on its mesh; a `WallBracket` takes the level's matrices ``ks`` instead of assembling them again."""
+    walls = bracket(mesh, ks) if isinstance(bracket, WallBracket) else bracket(mesh)
+    apply_bracket(level, *walls)
+
+
+def evaluate_fixed(mesh: Mesh, problem: Problem2D, s: AdaptSettings, bracket: Bracket) -> Level:
     """One level on a fixed mesh (no refinement), bracketed: the reported C and C0 and the total estimate as
     the adaptive loop computes them on its last level. Used by synthesis on morphed meshes."""
     lvl, _ = _level(mesh, np.array([d.er for d in problem.dielectrics])[mesh.region], s)
-    apply_bracket(lvl, *bracket(mesh))
+    ks, lvl.matrices = lvl.matrices, None
+    _bracket(lvl, mesh, bracket, ks)
     return lvl
 
 
@@ -252,14 +272,15 @@ def replace_truncation(level: Level, rel: dict[str, tuple[float, float]], source
 
 
 def adapt(problem: Problem2D, initial: MeshSettings, s: AdaptSettings, mesh: Mesh | None = None,
-          bracket: Callable[[Mesh], tuple[np.ndarray, np.ndarray]] | None = None,
+          bracket: Bracket | None = None,
           truncation: TruncationHook | None = None, mesh_cache: MeshCache | None = None) -> AdaptResult:
     """Run the adaptive loop on ``problem`` (a single line or a symmetric pair) from an initial gmsh mesh.
 
     ``mesh_cache``: the analysis's `MeshCache`: the initial mesh of the other symmetry mode
     is reused when the problems differ only in their outer conditions.
 
-    ``bracket(mesh)`` returns (C, C0) with the side walls grounded (adapt/truncation.py).
+    ``bracket(mesh)`` returns (C, C0) with the side walls grounded (adapt/truncation.py); a `WallBracket` is given the
+    level's matrices.
     ``truncation(level)``, called on each bracketed level, may replace the half-gap by another
     truncation estimate: it returns (relative capacitance errors per mode, or None to keep the half-gap;
     the name of the estimate used). Without it the loop uses the half-gap.
@@ -281,6 +302,7 @@ def adapt(problem: Problem2D, initial: MeshSettings, s: AdaptSettings, mesh: Mes
     stop = ""
     while True:
         lvl, marker = _level(mesh, er_table[mesh.region], s)
+        ks, lvl.matrices = lvl.matrices, None
         lvl.elapsed_s = time.perf_counter() - t_start
         levels.append(lvl)
         logger.debug("adapt level %d: %d nodes, %d dofs, est %.2e, %.3f s",
@@ -295,7 +317,7 @@ def adapt(problem: Problem2D, initial: MeshSettings, s: AdaptSettings, mesh: Mes
                                 f"the first level ran anyway and exceeded it (measured {lvl.elapsed_s:.3f} s)")
             return AdaptResult(levels, mesh, False, warnings, "time")
         if bracket is not None and s.err_tol is not None and _gate(lvl.est) <= s.err_tol:
-            apply_bracket(lvl, *bracket(mesh))
+            _bracket(lvl, mesh, bracket, ks)
             if truncation is not None:
                 rel, source = truncation(lvl)
                 if rel is not None:
@@ -306,6 +328,7 @@ def adapt(problem: Problem2D, initial: MeshSettings, s: AdaptSettings, mesh: Mes
                 warnings.append(f"side-wall truncation estimate ({_gate(lvl.trunc):.1e}) alone reaches "
                                 f"{s.trunc_fraction:g} x the tolerance ({s.err_tol:.1e}); the domain is too small")
                 return AdaptResult(levels, mesh, False, warnings, "truncation")
+        ks = None  # freed before the next level's factorisations
         if len(levels) >= 2 and s.err_tol is not None and s.param_tol is not None:
             z_new, z_old = modal_z(levels[-1]), modal_z(levels[-2])
             change = max(abs(z_new[k] - z_old[k]) / z_new[k] for k in z_new)
@@ -326,7 +349,9 @@ def adapt(problem: Problem2D, initial: MeshSettings, s: AdaptSettings, mesh: Mes
                 stop = "time"
                 break
         t_ref = time.perf_counter()
-        new = refine(s.strategy, mesh, dorfler_mark(marker, s.theta), problem, initial)
+        large = s.large_nodes is not None and lvl.nodes >= s.large_nodes
+        new = refine(s.strategy, mesh, dorfler_mark(marker, s.large_theta if large else s.theta), problem, initial,
+                     s.large_bisections if large else 1)
         refine_s = time.perf_counter() - t_ref
         growth = len(new.nodes) / lvl.nodes
         if len(new.nodes) > max_nodes:

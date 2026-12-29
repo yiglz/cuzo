@@ -48,6 +48,15 @@ class Preset:
     # Solve a mirror-symmetric cross-section on its half (single line: magnetic wall; pair: odd and even mode
     # separately); False keeps the full domain (used to check the half against the full solve).
     symmetry: bool = True
+    # Coated microstrip on a mesh of at least this many nodes marks with the larger θ and bisects the marked elements
+    # this many times (adapt/loop.py `large_nodes`). There the mask's thin layers make the mesh large while 10 to 150
+    # elements hold 60 % of the error indicator: with θ alone such runs took 4 to 10 levels that each added under 1 %
+    # nodes. The size: just below the smallest mesh of those runs (4.6 k nodes) and above the stored synthesis and
+    # tolerance-band calls' (2.7 k). θ and the bisections: the least total work, the node count summed over the levels,
+    # among five candidates on a drawn set of 13 coated pairs of two widths (half the work of θ alone).
+    coated_large_nodes: int = 4000
+    coated_large_theta: float = 0.8
+    coated_large_bisections: int = 2
 
     def __post_init__(self) -> None:
         if self.open_method not in OPEN_METHODS:
@@ -102,6 +111,12 @@ GENERAL_TIME_S = {"product": {
     ("lines", "sym_sl"): 16.0, ("lines", "offset_sl"): 6.0, ("lines", "surface_ms"): 8.0, ("lines", "coated_ms"): 64.0,
     ("lines", "embedded_ms"): 12.0, ("lines", "cpw"): 32.0, ("lines", "gcpw"): 16.0,
 }}
+
+
+# The time limit (s) of an analysis with its refinement for a pair's mutual terms (`settings.mutual_refine`), where the caller
+# gives no `budget.time_s`: about three times the slowest of 58 measured weakly coupled pairs. The first analysis keeps its
+# own default, and the limit used is in the result; it is no part of the resolved settings, so `input_hash` is unchanged.
+MUTUAL_TIME_S = 60.0
 
 
 # Default tolerance-band budget, s (`settings.budget.band_time_s`): above the largest measured whole tolerance

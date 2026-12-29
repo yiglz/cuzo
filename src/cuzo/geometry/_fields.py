@@ -3,7 +3,38 @@
 import math
 from typing import Any
 
+import numpy as np
+
 from cuzo.errors import InvalidInputError
+
+
+def plain(value: Any) -> Any:
+    """``value`` with numpy numbers as Python numbers and with tuples and numpy arrays as lists, at every depth; the same
+    object where it holds none."""
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, tuple):
+        return [plain(v) for v in value]
+    if isinstance(value, list):
+        out = [plain(v) for v in value]
+        return value if all(a is b for a, b in zip(out, value)) else out
+    if isinstance(value, dict):
+        d = {k: plain(v) for k, v in value.items()}
+        return value if all(d[k] is v for k, v in value.items()) else d
+    return value
+
+
+def python_numbers(value: Any) -> Any:
+    """A copy of the nested dictionaries and lists of ``value`` with numpy numbers as Python numbers of the same value."""
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, dict):
+        return {k: python_numbers(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(python_numbers(v) for v in value)
+    return value
 
 
 def require_dict(value: Any, path: str) -> dict:

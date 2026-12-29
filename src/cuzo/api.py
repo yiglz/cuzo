@@ -9,17 +9,17 @@ C, C0 → line parameters with a per-quantity error estimate → ``result-v0``.
 import logging
 import math
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
-from functools import partial
+from functools import partial, wraps
 
 import numpy as np
 
 from cuzo import __version__
 from cuzo.adapt.domain import adapt_growing
-from cuzo.adapt.loop import AdaptResult, AdaptSettings, adapt, apply_bracket
-from cuzo.adapt.truncation import dirichlet_wall_capacitances
-from cuzo.errors import UnsupportedStructureError
+from cuzo.adapt.loop import AdaptResult, AdaptSettings, adapt, apply_bracket, node_limit
+from cuzo.adapt.truncation import WallBracket, dirichlet_wall_capacitances
+from cuzo.errors import InvalidInputError, MeshError, NativeMeshError, UnsupportedStructureError
 from cuzo.extract.general import general_line
 from cuzo.extract.lines import single_line
 from cuzo.extract.modal import mutual_estimate, odd_mode, symmetric_pair
@@ -27,15 +27,20 @@ from cuzo.geometry.builder import (BroadsideSI, CoplanarSI, MaskSI, MicrostripSI
                                        build_broadside_half, build_coplanar, build_coplanar_half, build_microstrip,
                                        build_microstrip_half, build_stripline, build_stripline_half,
                                        build_stripline_half_line, mirror_symmetric, y_mirror_symmetric)
+from cuzo.geometry._fields import plain, python_numbers
+from cuzo.geometry.copper_faces import CopperFaces, place
+from cuzo.geometry.extremes import extreme_length, farthest_length
 from cuzo.geometry.families import resolve
 from cuzo.geometry.stackup import validate_stackup
 from cuzo.geometry.structure import validate_structure
 from cuzo.hashing import input_hash
+from cuzo.inputs import completed
 from cuzo.laminates import BAND_REFUSAL, LOSSLESS_REFUSAL, refuse_reference
 from cuzo.mesh import prepare
 from cuzo.mesh.base import GROUND, MeshSettings, Problem2D
+from cuzo.mesh.first_size import first_mesh_nodes
 from cuzo.mesh.gmsh_backend import MeshCache
-from cuzo.presets import preset, resolve_settings, with_band_default
+from cuzo.presets import MUTUAL_TIME_S, preset, resolve_settings, with_band_default
 
 logger = logging.getLogger(__name__)
 
@@ -141,7 +146,7 @@ def _pair_halves(run_half: Callable[[str, AdaptSettings], _Part], s: AdaptSettin
     the odd mode runs first with half of it, the even mode with all that remains; node and iteration
     budgets apply to each half. Estimates are relative, per mode: Zodd and
     εeff_odd take the odd run's Z0 and εeff estimates, Zeven and εeff_even the even run's. Zdiff = 2·Zodd and
-    Zcomm = Zeven/2 in value, with the same relative estimate as their mode (Zdiff's is Zodd's); a pair
+    Zcomm = Zeven/2 in value, with the same relative estimate as their mode (Zdiff's is Zodd's, Zcomm's is Zeven's); a pair
     delay's estimate is half its mode's εeff estimate.
 
     ``odd_only`` (synthesis inner evaluations for Zdiff / Zodd): the odd
@@ -170,7 +175,7 @@ def _pair_halves(run_half: Callable[[str, AdaptSettings], _Part], s: AdaptSettin
     c = maxwell(float(po.c[0, 0]), float(pe.c[0, 0]))
     c0 = maxwell(float(po.c0[0, 0]), float(pe.c0[0, 0]))
     eo, ee = po.est["eps_eff"], pe.est["eps_eff"]
-    est = {"z_odd": po.est["z0"], "z_even": pe.est["z0"], "z_diff": po.est["z0"],
+    est = {"z_odd": po.est["z0"], "z_even": pe.est["z0"], "z_diff": po.est["z0"], "z_comm": pe.est["z0"],
            "eps_eff_odd": eo, "eps_eff_even": ee,
            "delay_odd_s_per_m": 0.5 * eo, "delay_odd_ps_per_mm": 0.5 * eo,
            "delay_even_s_per_m": 0.5 * ee, "delay_even_ps_per_mm": 0.5 * ee}
@@ -178,7 +183,7 @@ def _pair_halves(run_half: Callable[[str, AdaptSettings], _Part], s: AdaptSettin
 
 
 _ODD_KEYS = frozenset({"z_odd", "z_diff", "eps_eff_odd", "delay_odd_s_per_m", "delay_odd_ps_per_mm"})
-_EVEN_KEYS = frozenset({"z_even", "eps_eff_even", "delay_even_s_per_m", "delay_even_ps_per_mm"})
+_EVEN_KEYS = frozenset({"z_even", "z_comm", "eps_eff_even", "delay_even_s_per_m", "delay_even_ps_per_mm"})
 
 
 def _converged_by_output(est: dict[str, float], kinds: tuple[str, ...], parts: list[_Part]) -> dict[str, bool]:
@@ -228,7 +233,7 @@ def fresh_half(g: StriplineSI | MicrostripSI, kind: str, p, s: AdaptSettings) ->
     if isinstance(g, StriplineSI):
         margin, _, initial_half = stripline_meshing(g, p)
         problem = half_problem(g, kind, margin)
-        run = adapt(problem, initial_half, s, bracket=lambda m: dirichlet_wall_capacitances(m, problem, p.order))
+        run = adapt(problem, initial_half, s, bracket=WallBracket(problem, p.order))
         return _finish(run, problem, p.order, margin)
     grow = partial(adapt_growing, jump=p.open_schedule == "jump")
     margin0, init = microstrip_meshing(g, p)
@@ -239,15 +244,17 @@ def fresh_half(g: StriplineSI | MicrostripSI, kind: str, p, s: AdaptSettings) ->
     return _finish(run, problem, p.order, box_margin)
 
 
-def solve(stackup: dict, structure: dict, settings: dict | None = None, odd_only: bool = False) -> Solved:
+def solve(stackup: dict, structure: dict, settings: dict | None = None, odd_only: bool = False, *, split: tuple = (),
+          band_of: str | None = None) -> Solved:
     """``analyze()`` with its geometry and solved parts kept (used by ``synthesize``).
 
     ``odd_only``: for a pair solved by symmetry halves, only the odd half is solved (as in the full analysis), and
     the result carries only the odd-mode outputs (z_odd, z_diff, eps_eff_odd, the odd delays) and their estimates;
     an internal result for the synthesis search, never returned to a caller. Ignored
-    for a single line or a pair solved on the full domain."""
+    for a single line or a pair solved on the full domain. ``split``: slab groups kept apart from equal-εr neighbours.
+    ``band_of``: the target whose tolerance band a pair solved whole gets (`synth.pairs`; None: Zdiff)."""
     keep: list[Solved] = []
-    analyze(stackup, structure, settings, _keep=keep, _odd_only=odd_only)
+    analyze(stackup, structure, settings, _keep=keep, _odd_only=odd_only, _split=split, _band_of=band_of)
     return keep[0]
 
 
@@ -312,9 +319,88 @@ def _coplanar_resolved(r, kinds, parts) -> dict:
     return out
 
 
+NODES_PER_S = {0: 2e4, 100_000: 1e4}  # by node count: no first mesh is made faster; measured: up to 7e3 nodes/s, 2e3 above 1e5 nodes
+OWN_LIMIT_FLOOR = 20_000  # a caller's lower node limit is applied to the mesh itself, which such a count makes in seconds
+
+
+def _refuse_large(problem: Problem2D, init: MeshSettings, s: AdaptSettings, default_time_s: float, stackup: dict,
+                  structure: dict) -> None:
+    """`InvalidInputError` before gmsh is called when the first mesh is sure to be above the node limit, or so large that
+    neither the call's time budget nor the preset's default is enough to make it; it names the length farthest from the
+    others. A time budget below the default never refuses a call: its first level runs, and the result is not converged."""
+    n = first_mesh_nodes(problem, init).nodes
+    limit = node_limit(s)[0]
+    own = s.max_nodes is not None
+    allowed_s = max(s.time_s, default_time_s) if s.time_s is not None else math.inf
+    late = n > allowed_s * max((k, v) for k, v in NODES_PER_S.items() if n >= k)[1]
+    above = n > (max(limit, OWN_LIMIT_FLOOR) if own else limit)
+    if not (above or late):
+        return
+    logger.debug("analyze: refused, a first mesh of at least %.0f nodes", n)
+    count = f"{float(f'{n:.2g}'):,.0f}".replace(",", " ")
+    why = f"above the node limit of {limit}" if above else (
+        f"more than {allowed_s:g} s allow; settings.budget.time_s sets a longer time")
+    f = farthest_length(stackup, structure)
+    if f is None or (own and above):
+        raise InvalidInputError("settings.budget.max_nodes", f"the initial mesh has at least {count} nodes, {why}")
+    raise InvalidInputError(f.path, f"{f.value:g} um beside the section's other lengths (about {f.typical:.3g} um) needs a first "
+                                    f"mesh of at least {count} nodes, {why}")
+
+
+def _too_extreme(stackup: dict, structure: dict) -> InvalidInputError | None:
+    """The error that names the length no mesh can be made for, None when the call's lengths are within reach of each other."""
+    f = extreme_length(stackup, structure)
+    if f is None:
+        return None
+    return InvalidInputError(f.path, f"{f.value:g} um cannot be meshed beside the section's other lengths (about {f.typical:.3g} um)")
+
+
+def _finite(x) -> bool:
+    """No NaN and no infinity in the nested lists and dictionaries of ``x``."""
+    if isinstance(x, dict):
+        return all(_finite(v) for v in x.values())
+    if isinstance(x, (list, tuple)):
+        return all(_finite(v) for v in x)
+    return not isinstance(x, float) or math.isfinite(x)
+
+
+NOT_FINITE = "the result holds a value that is not finite; it is not converged"
+
+
+def _guarded(run: Callable[..., dict]) -> Callable[..., dict]:
+    """`analyze` with the native libraries loaded before any clock is read, the inputs completed (`inputs.completed`) as plain
+    Python numbers and lists, an error that names the length where numbers too far apart broke the mesh or the arithmetic, no
+    converged result that holds a value which is not finite, and plain Python numbers in the result."""
+    @wraps(run)
+    def call(stackup: dict, structure: dict, settings: dict | None = None, *, frequencies_hz: Sequence[float] | None = None,
+             **internal) -> dict:
+        prepare()
+        stackup, structure = completed(stackup, structure, frequencies_hz=frequencies_hz)
+        settings = plain(settings)
+        try:
+            result = run(stackup, structure, settings, **internal)
+        except NativeMeshError:
+            raise
+        except (MeshError, ArithmeticError, ValueError) as exc:  # numbers too far apart for gmsh or for the arithmetic
+            far = _too_extreme(stackup, structure)
+            if far is None:
+                raise
+            raise far from exc
+        if not _finite(result.get("points", result.get("outputs"))):  # never a converged result
+            result["quality"]["converged"] = False
+            result["quality"]["warnings"] = [*result["quality"]["warnings"], NOT_FINITE]
+            for pt in result.get("points", ()):
+                pt["converged"] = pt["converged"] and _finite(pt)
+        return python_numbers(result)
+    return call
+
+
+@_guarded
 def analyze(stackup: dict, structure: dict, settings: dict | None = None, *, laminates: dict | None = None,
+            frequencies_hz: Sequence[float] | None = None,
             _keep: list | None = None, _odd_only: bool = False, _tol_scale: float = 1.0, _sink: list | None = None,
-            _split: tuple = (), _hash_stackup: dict | None = None, _whole: bool = False) -> dict:
+            _split: tuple = (), _hash_stackup: dict | None = None, _whole: bool = False,
+            _band_of: str | None = None, _copper: CopperFaces | None = None) -> dict:
     """Analyse a single-ended line, an edge-coupled pair, or three or four traces side by side, of any supported family
     (symmetric or offset stripline; surface, coated or embedded microstrip; cpw; gcpw; several dielectric slabs per
     side), or a broadside-coupled stripline pair, adaptive P2. A pair whose two traces are alike (the section maps onto
@@ -331,15 +417,17 @@ def analyze(stackup: dict, structure: dict, settings: dict | None = None, *, lam
     ``_split`` (internal, the lossy call's split analysis): builder `split` groups that keep
     equal-εr slabs apart; () for every other call. ``_hash_stackup`` (internal, the lossy call with a laminate-library
     material): the stackup as given with the constructions it uses, hashed instead of the resolved one; None for every
-    other call. ``_whole`` (internal): the whole section is solved even when a symmetry half applies.
+    other call. ``_whole`` (internal): the whole section is solved even when a symmetry half applies. ``_copper``
+    (internal, the lossy call with rough copper): the copper faces moved, the dielectrics in place
+    (`geometry.copper_faces`); None for every other call.
 
-    A structure with ``solve.frequencies_hz`` is a lossy call: it returns ``result-v1``
-    (`cuzo.lossy`); without it the call is the v0 call, unchanged.
+    ``frequencies_hz`` (Hz) makes a lossy call, the same as `structure.solve.frequencies_hz`: it returns ``result-v1``
+    (`cuzo.lossy`); without frequencies the call is the v0 call, unchanged. ``schema`` may be left out of the stackup and
+    the structure: the current version is meant.
 
     The time budget bounds the analysis: the native libraries are loaded first (`cuzo.mesh.prepare`), before any
     clock is read, so a first call in a fresh installation spends its budget on the analysis, as every later call does.
     """
-    prepare()
     t0 = time.perf_counter()
     resolved_settings, warnings = resolve_settings(settings)
     st = validate_structure(structure)
@@ -362,14 +450,34 @@ def analyze(stackup: dict, structure: dict, settings: dict | None = None, *, lam
     settings_adapt = AdaptSettings(
         order=p.order, estimator="residual", strategy="bisect", theta=p.theta, safety=p.safety,
         err_tol=p.err_tol * _tol_scale, param_tol=p.param_tol * _tol_scale, max_nodes=budget["max_nodes"],
-        max_iterations=budget["max_iterations"], time_s=budget["time_s"], reserve_solves=1.0)  # one solve in reserve
+        max_iterations=budget["max_iterations"], time_s=budget["time_s"], reserve_solves=1.0,  # one solve in reserve
+        **(dict(large_nodes=p.coated_large_nodes, large_theta=p.coated_large_theta, large_bisections=p.coated_large_bisections)
+           if r.family == "coated_ms" else {}))
     s_si = None if r.s is None else r.s * _UM
     w_top_si = None if r.w_top == r.w else r.w_top * _UM  # a trapezoid; None: the rectangle
     split = _split
     if st.tolerances is not None:  # every corner a valid input, before any evaluation
         from cuzo.synth.tolerance import resolve_tolerances, split_groups
-        resolve_tolerances(st.tolerances, r)
-        split = split_groups(r, st.tolerances)  # () unless an εr key targets one slab of a merged region
+        if whole := general is not None:
+            from cuzo.synth.pairs import band_split, check_band
+            edits = check_band(st.tolerances, (stackup, structure), r)
+            split = band_split(r, st.tolerances)
+        else:
+            resolve_tolerances(st.tolerances, r)
+            split = split_groups(r, st.tolerances)  # () unless an εr key targets one slab of a merged region
+    to_check = [True]
+
+    def check_first(problem: Problem2D, init: MeshSettings) -> None:  # once, before the first mesh
+        if to_check:
+            to_check.clear()
+            default = resolve_settings({"preset": resolved_settings["preset"]}, phase8=phase8_family(r), cpw=r.family == "cpw",
+                                       budget_class=budget_class(r), general=general)[0]
+            _refuse_large(problem, init, settings_adapt, default["budget"]["time_s"], stackup, structure)
+
+    def built(build: Callable[..., Problem2D], g, *args) -> Problem2D:  # the drawn section, or its copper moved
+        problem = build(g, *args)
+        return problem if _copper is None else place(problem, build(resolved_si(_copper.line), *args), _copper, _UM)
+
     pair = r.s is not None or r.family == "broadside_sl"
     alike = r.w2 is None and not r.more  # a pair of alike traces (a broadside pair: checked on its section below)
     if r.family == "broadside_sl":  # closed: planes at y = 0 and y = b, bracketed side walls
@@ -377,15 +485,16 @@ def analyze(stackup: dict, structure: dict, settings: dict | None = None, *, lam
         margin, initial, _ = stripline_meshing(g, p)
 
         def closed(problem: Problem2D, s: AdaptSettings, init: MeshSettings = initial, mc: MeshCache | None = None) -> _Part:
-            return _finish(adapt(problem, init, s, bracket=lambda m: dirichlet_wall_capacitances(m, problem, p.order),
+            check_first(problem, init)
+            return _finish(adapt(problem, init, s, bracket=WallBracket(problem, p.order),
                                  mesh_cache=mc), problem, p.order, margin)
 
-        full_problem = build_broadside(g, margin, "neumann")
+        full_problem = built(build_broadside, g, margin, "neumann")
         # alike: the half turn about the section's centre exchanges the traces (with no offset, the mirror about the
         # mid-plane), checked on the built section
         alike = y_mirror_symmetric(full_problem, g.b, rotate=True)
         run_full = lambda s: closed(full_problem, s)  # noqa: E731
-        run_half = lambda mode, s: closed(build_broadside_half(g, margin), s)  # noqa: E731
+        run_half = lambda mode, s: closed(built(build_broadside_half, g, margin), s)  # noqa: E731
     elif r.family in ("sym_sl", "offset_sl"):  # closed: planes at y = 0 and y = b, bracketed side walls
         g = resolved_si(r, split)
         margin, initial, initial_half = stripline_meshing(g, p)
@@ -393,13 +502,15 @@ def analyze(stackup: dict, structure: dict, settings: dict | None = None, *, lam
         cache = MeshCache() if r.s is not None else None  # the pair's halves share initial meshes
 
         def closed(problem: Problem2D, s: AdaptSettings, init: MeshSettings = initial, mc: MeshCache | None = None) -> _Part:
-            return _finish(adapt(problem, init, s, bracket=lambda m: dirichlet_wall_capacitances(m, problem, p.order),
+            check_first(problem, init)
+            return _finish(adapt(problem, init, s, bracket=WallBracket(problem, p.order),
                                  mesh_cache=mc), problem, p.order, margin)
 
-        full_problem = build_stripline(g, margin, "neumann")
+        full_problem = built(build_stripline, g, margin, "neumann")
         run_full = lambda s: closed(full_problem, s)  # noqa: E731
         run_half = lambda mode, s: closed(  # noqa: E731
-            build_stripline_half_line(g, margin) if g.s is None else build_stripline_half(g, margin, mode), s, initial_half,
+            built(build_stripline_half_line, g, margin) if g.s is None else built(build_stripline_half, g, margin, mode), s,
+            initial_half,
             cache)
     elif r.family in ("surface_ms", "coated_ms", "embedded_ms", "cpw", "gcpw"):  # open: growing bracketed box
         gm = resolved_si(r, split) if r.family not in ("cpw", "gcpw") else resolved_si(r)
@@ -413,15 +524,16 @@ def analyze(stackup: dict, structure: dict, settings: dict | None = None, *, lam
 
         def opened(make: Callable[[float], Problem2D], s: AdaptSettings, half: bool = False,
                    mc: MeshCache | None = None) -> _Part:
+            check_first(make(margin0), init(margin0, half))
             run, problem, box_margin, box_warnings = grow(
                 make, lambda m: init(m, half), margin0, p.open_growth, replace(s, trunc_fraction=p.open_trunc_fraction),
                 p.order, p.open_max_boxes, **({"mesh_cache": mc} if mc is not None else {}))
             run.warnings.extend(box_warnings)
             return _finish(run, problem, p.order, box_margin)
 
-        full_problem = full(gm, margin0, margin0)
-        run_full = lambda s: opened(lambda m: full(gm, m, m), s)  # noqa: E731
-        run_half = lambda mode, s: opened(lambda m: half_(gm, m, m, mode), s, True, cache)  # noqa: E731
+        full_problem = built(full, gm, margin0, margin0)
+        run_full = lambda s: opened(lambda m: built(full, gm, m, m), s)  # noqa: E731
+        run_half = lambda mode, s: opened(lambda m: built(half_, gm, m, m, mode), s, True, cache)  # noqa: E731
     else:
         raise UnsupportedStructureError(f"analysis of '{r.family}' is not supported yet")
     # Symmetry halves: only when the full cross-section is checked
@@ -505,7 +617,8 @@ def analyze(stackup: dict, structure: dict, settings: dict | None = None, *, lam
     if st.tolerances is not None and kinds != ("odd",):  # tolerance band of the analysed geometry
         from cuzo.synth.tolerance import tolerance_band
 
-        result["tolerance"] = tolerance_band(solved, st.tolerances, r, p, settings_adapt, budget.get("band_time_s"))
+        result["tolerance"] = tolerance_band(solved, st.tolerances, r, p, settings_adapt, budget.get("band_time_s"),
+                                             **({"pair": (_band_of or "zdiff", (stackup, structure), edits, split)} if whole else {}))
         ran_out = [w for w in result["tolerance"]["warnings"] if w.startswith("tolerance-band time budget")]
         if ran_out:  # the band budget ran out: never silent; the other reasons of tolerance.converged = false
             result["quality"]["converged"] = False  # leave quality as it is (the nominal's own flag)
@@ -515,7 +628,7 @@ def analyze(stackup: dict, structure: dict, settings: dict | None = None, *, lam
     if _sink is not None:
         _sink.append(solved)
     if resolved_settings.get("mutual_refine") and _keep is None and _tol_scale == 1.0 and kinds != ("odd",)             and pair and alike:
-        return _refine_mutual(stackup, structure, settings, result, t0, _sink, _split)
+        return _refine_mutual(stackup, structure, settings, result, t0, _sink, _split, _copper)
     return result
 
 
@@ -556,12 +669,15 @@ def mutual_ratios(result: dict) -> dict[str, float]:
 
 
 def _refine_mutual(stackup: dict, structure: dict, settings: dict, first: dict, t0: float,
-                   sink: list | None = None, split: tuple = ()) -> dict:
+                   sink: list | None = None, split: tuple = (), copper: CopperFaces | None = None) -> dict:
     """Re-analyse with err_tol and param_tol scaled by the smallest target / estimate ratio until every mutual row
-    meets its target, at most MUTUAL_MAX_ROUNDS times, within the caller's time budget. The
+    meets its target, at most MUTUAL_MAX_ROUNDS times, within the caller's time budget, or within MUTUAL_TIME_S (the
+    first analysis included) when the caller gives none. The
     estimate is proportional to the per-capacitance relative errors, which the adaptive loop drives below err_tol,
     so the ratio is the needed reduction of err_tol to first order. Not met: `converged = false` and a warning."""
     total = first["settings"]["budget"]["time_s"]
+    if (settings.get("budget") or {}).get("time_s") is None and total is not None:
+        total = max(total, MUTUAL_TIME_S)
     inner = {k: v for k, v in settings.items() if k != "mutual_refine"}
     res, scale, rounds = first, 1.0, 0
     while rounds < MUTUAL_MAX_ROUNDS and min(mutual_ratios(res).values()) < 1.0:
@@ -570,11 +686,11 @@ def _refine_mutual(stackup: dict, structure: dict, settings: dict, first: dict, 
             break
         scale *= min(float(min(mutual_ratios(res).values())), MUTUAL_MIN_STEP)
         res = analyze(stackup, structure, {**inner, "budget": {**(inner.get("budget") or {}), "time_s": remaining}},
-                      _tol_scale=scale, _sink=sink, _split=split)
+                      _tol_scale=scale, _sink=sink, _split=split, _copper=copper)
         rounds += 1
     met = bool(min(mutual_ratios(res).values()) >= 1.0)
     q = dict(res["quality"])
-    q["mutual_refine"] = {"met": met, "rounds": rounds, "tol_scale": scale}
+    q["mutual_refine"] = {"met": met, "rounds": rounds, "tol_scale": scale, "time_s": total}
     if not met:
         q["converged"] = False
         q["warnings"] = [*q["warnings"], f"mutual-term targets (the error targets of c12, c0_12 and fext in "

@@ -133,8 +133,6 @@ def _reject_unsupported(st: Structure) -> None:
         raise InvalidInputError("structure.w_gnd", "only allowed with a coplanar gap g")
     if st.more and st.tolerances is not None:
         raise UnsupportedStructureError("a tolerance band of three or four lines is not supported yet")
-    if st.w2 is not None and st.w2 != st.w and st.tolerances is not None:
-        raise UnsupportedStructureError("a tolerance band of a pair of two widths is not supported yet")
 
 
 @dataclass(frozen=True)
@@ -266,6 +264,9 @@ def top_width(st: Structure, t: float) -> float:
         return st.w
     path = "structure.etch" if st.etch is not None else "structure.w_top"
     w_top = st.w - 2 * t / st.etch["value"] if st.etch is not None else st.w_top
+    if w_top == st.w and st.etch is not None and t > 0:
+        raise InvalidInputError("structure.etch.value", f"{st.etch['value']:g} is too large: the top width equals the bottom "
+                                                        "width; leave etch out for a rectangle")
     if w_top == st.w and st.etch is None:
         return st.w
     if t == 0:
@@ -518,9 +519,7 @@ def _microstrip(st: Structure, signal: Layer, inner: _Walk, outer: _Walk, outwar
 def _broadside(layers: tuple[Layer, ...], index: dict[str, int], i: int, st: Structure) -> ResolvedStripline:
     """A broadside pair: the traces on `signal_layer` and `broadside_layer`, dielectric only between them, a plane
     beyond each; rectangles (strips for zero thickness). Each trace its own width and thickness, any stack, a horizontal
-    offset between the traces' centres. The tolerance band is refused (UnsupportedStructureError)."""
-    if st.tolerances is not None:
-        raise UnsupportedStructureError("a tolerance band of a broadside pair is not supported yet")
+    offset between the traces' centres."""
     if st.w_top is not None or st.etch is not None:
         raise UnsupportedStructureError("a trapezoidal broadside pair is not supported yet; give rectangles (no w_top or etch)")
     if st.broadside_layer not in index:

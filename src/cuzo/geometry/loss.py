@@ -395,6 +395,21 @@ def plane_distance(r: ResolvedStripline) -> float:
     return r.h + r.t + r.h_top
 
 
+def default_plane_width(r: ResolvedStripline) -> tuple[float, float]:
+    """(w_span, W): the conductors' span and the default width of a return plane, W = w_span + 2·k·d (k = 40, d = h with
+    one plane; k = 2, d = b with two), in µm."""
+    if general_line(r):  # the conductors' span at their bottom faces (the coplanar grounds' outer edges included)
+        x0, x1 = conductor_span(r)
+        span = x1 - x0
+    else:  # one line or a symmetric pair, as written since 1.2
+        span = r.w if r.s is None else 2 * r.w + r.s
+        if r.family == "gcpw" and r.w_gnd is not None:
+            span += 2 * r.g + 2 * r.w_gnd
+    two = len(r.plane_ids) == 2
+    d = plane_distance(r) if two else r.h
+    return span, span + 2 * (K_TWO_PLANES if two else K_ONE_PLANE) * d
+
+
 def return_planes(st: Structure, r: ResolvedStripline, layers: tuple[Layer, ...]) -> list[dict]:
     """Each reference plane's width and thickness (µm): the width as given in
     `structure.return_planes`, or the default rule W = w_span + 2·k·d (k = 40, d = h with one plane; k = 2, d = b with
@@ -406,16 +421,7 @@ def return_planes(st: Structure, r: ResolvedStripline, layers: tuple[Layer, ...]
             raise InvalidInputError(f"structure.return_planes.{lid}",
                                     "must name a reference plane of this line"
                                     + (f" ({', '.join(r.plane_ids)})" if r.plane_ids else " (it has none)"))
-    if general_line(r):  # the conductors' span at their bottom faces (the coplanar grounds' outer edges included)
-        x0, x1 = conductor_span(r)
-        span = x1 - x0
-    else:  # one line or a symmetric pair, as written since 1.2
-        span = r.w if r.s is None else 2 * r.w + r.s
-        if r.family == "gcpw" and r.w_gnd is not None:
-            span += 2 * r.g + 2 * r.w_gnd
-    two = len(r.plane_ids) == 2
-    d = plane_distance(r) if two else r.h
-    default = span + 2 * (K_TWO_PLANES if two else K_ONE_PLANE) * d
+    span, default = default_plane_width(r)
     by_id = {layer.id: layer for layer in layers}
     out = []
     for lid in r.plane_ids:

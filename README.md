@@ -1,255 +1,305 @@
 # cuzo
 
-cuzo is a 2D quasi-static field solver for PCB transmission-line cross-sections. The name joins Cu, copper, and Zo, the line impedance.
+cuzo is an open-source 2D field solver for PCB traces, in Python. It computes their impedance, loss and coupling from the cross-section, and tells you how far each number can be trusted.
 
-## What cuzo computes
+[![PyPI](https://img.shields.io/pypi/v/cuzo)](https://pypi.org/project/cuzo/) [![Python](https://img.shields.io/pypi/pyversions/cuzo)](https://pypi.org/project/cuzo/) [![Licence](https://img.shields.io/pypi/l/cuzo)](https://github.com/yiglz/cuzo/blob/main/LICENSE)
 
-- The characteristic impedance, effective permittivity and delay of a single line; the odd-, even-, differential- and common-mode impedances of a pair, with its odd- and even-mode permittivities and delays.
-- The R, L, G and C matrices per unit length at every requested frequency, with the attenuation and phase constant of each mode.
-- A loss budget at every frequency: dielectric, smooth conductor and roughness, in Np/m and dB/m.
-- Conductor roughness per copper face with the gradient model.
-- A constant or a wideband Debye dielectric model for each material.
-- Synthesis for a target impedance in one variable: the trace width, the pair gap, the coplanar gap, a dielectric height, the copper thickness or εr.
-- A tolerance band of the impedance from the input tolerances, with the sensitivities and the extreme corners.
-- Files for circuit simulators: Touchstone, W-element and CSV, on a dense frequency grid.
-- Sweeps over one or two inputs, and the potential and electric field of each mode.
+![Cross-section of a differential pair over a ground plane, with the electric field strongest in the gap and at the trace corners](https://raw.githubusercontent.com/yiglz/cuzo/main/docs/pair_field.png)
 
-The structure families are `surface_ms`, `coated_ms`, `embedded_ms`, `sym_sl`, `offset_sl`, `cpw` and `gcpw`: surface, coated and embedded microstrip, symmetric and offset stripline, and coplanar waveguide with and without a ground plane, as single lines, pairs, pairs of two widths and three or four traces side by side, with rectangular or trapezoidal traces; and `broadside_sl`, a pair with one trace on each of two signal layers between two planes. Every result carries its own error estimates, converged flags and warnings.
+*A differential pair solved by cuzo. Colour is the strength of the electric field; white lines join points of equal voltage, 0.1 V apart.*
 
 ## What cuzo brings
 
-cuzo is the first field solver that corrects the roughness loss counted twice where two rough faces meet at a trace corner. It is the first that lets the user state where the drawn copper face lies in the roughness profile: at the mean surface, at the peaks, or at a given offset. It is the first whose tolerance band carries the solver's own error estimate (the band widened by it), and whose synthesis returns the achieved impedance with that estimate, accepts a target that lies inside it at a range end, and names the reachable range and any excluded band when a target cannot be met. It is the first whose every loss result carries its models, its sources, its validity limits and its validation statement.
-
-cuzo is the first open-source solver that reports error estimates for the resistance and the inductance of the lossy solve, with a converged flag at every frequency point, and the first open-source solver with a three-part loss budget: dielectric, smooth conductor, roughness.
-
-cuzo introduces roughness reactance by moving each rough face, frequency by frequency, and roughness per face on bare copper, the side walls included, with the gradient model.
-
-## The corner correction
-
-Where two rough faces of a trace meet, per-face roughness models count the loss of the corner zone twice. cuzo corrects this at every such corner, for rectangular and trapezoidal traces, at corner angles from 45° to 90°. Its two constants are calibrated against 204 reference solutions that resolve the roughness profile as a graded conductivity, and the resistance agrees with them within 0.71 % rms.
-
-## What every loss result carries
-
-Every loss result states its own models, sources, limits and validation statement under `loss_model`: the conductor method in `conductor` with `conductor_sources` and `conductor_limits`; each dielectric material in `dielectric.<layer>` with its `sources` and `limits`; the roughness model in `roughness` with its `sources` and `limits`; the definition of the loss budget in `loss_budget`; and the `validation_statement`.
-
-## Example
-
-```python
-from cuzo import analyze, synthesize
-
-rough = {"model": "gradient", "rq": 1.0, "level": "mean_surface"}
-stackup = {
-    "schema": "stackup-v0",
-    "layers": [
-        {"id": "S", "kind": "copper", "role": "signal", "thickness": 35.0,
-         "conductivity": 5.8e7, "roughness": rough},
-        {"id": "D1", "kind": "dielectric", "subtype": "core", "thickness": 100.0,
-         "material": {"er": 4.3, "df": 0.002, "model": {"type": "constant"}}},
-        {"id": "P2", "kind": "copper", "role": "plane", "thickness": 35.0,
-         "conductivity": 5.8e7, "roughness": rough},
-    ],
-}
-line = {"schema": "structure-v0", "signal_layer": "S", "w": 100.0,
-        "solve": {"mode": "analyze", "frequencies_hz": [1e9, 1e10]}}
-
-result = analyze(stackup, line)
-for p in result["points"]:
-    m = p["modes"]["single"]
-    b = m["loss_budget"]
-    print(f"{p['f_hz'] / 1e9:g} GHz: eps_eff {m['eps_eff']:.3f}, "
-          f"loss {b['total_db_per_m']:.3g} dB/m = dielectric {b['dielectric_db_per_m']:.3g} "
-          f"+ conductor {b['conductor_db_per_m']:.3g} + roughness {b['roughness_db_per_m']:.3g}, "
-          f"R estimate {m['est']['r']:.1e}, converged {p['converged']}")
-
-target = {"schema": "structure-v0", "signal_layer": "S", "w": 100.0,
-          "solve": {"mode": "synthesize", "target": {"z0": 50.0}, "vary": "w", "range": [50.0, 400.0]}}
-s = synthesize(stackup, target)
-print(f"w = {s['synthesis']['value']:.1f} um for Z0 = {s['synthesis']['achieved']:.2f} ohm, "
-      f"estimate {s['quality']['est_error_by_output']['z0']:.1e}")
-```
-
-Output:
-
-```
-1 GHz: eps_eff 2.891, loss 4.76 dB/m = dielectric 0.257 + conductor 3.48 + roughness 1.02, R estimate 2.9e-03, converged True
-10 GHz: eps_eff 2.808, loss 28.3 dB/m = dielectric 2.55 + conductor 11.1 + roughness 14.7, R estimate 2.2e-03, converged True
-w = 169.8 um for Z0 = 50.00 ohm, estimate 8.5e-04
-```
-
-Lengths are in µm, frequencies in Hz, and the estimates are relative.
-
-## Files, sweeps and fields
-
-These blocks go on from the example above, with a pair on smooth copper.
-
-### Files for circuit simulators
-
-`solve_frequencies` lists the frequencies to solve, `analyze` solves them, and `cuzo.export` writes the line at any frequency up to the highest one: S-parameters of a length of line as Touchstone, or R, L, G and C per metre as a W-element table or CSV. Each file states its largest error estimates and what the interpolation adds. The setting `one_mesh` solves every frequency on one conductor mesh, so R and L run through 100 MHz without a step.
-
-```python
-from cuzo.export import write_csv, write_touchstone, write_w_element
-from cuzo.grid import solve_frequencies
-
-smooth = {**stackup, "layers": [{k: v for k, v in layer.items() if k != "roughness"} for layer in stackup["layers"]]}
-pair = {"schema": "structure-v0", "signal_layer": "S", "w": 100.0, "coupled": True, "s": 120.0}
-solved = analyze(smooth, {**pair, "solve": {"mode": "analyze", "frequencies_hz": solve_frequencies(20e9)}},
-                 {"one_mesh": True})
-
-grid = [k * 1e7 for k in range(2001)]  # 0 to 20 GHz in steps of 10 MHz
-write_touchstone(solved, length=50_000.0, path="pair.s4p", frequencies_hz=grid)  # 50 mm of line
-write_touchstone(solved, length=50_000.0, path="pair_mixed.s4p", mixed_mode=True, frequencies_hz=grid)
-write_w_element(solved, "pair.inc", frequencies_hz=grid)
-write_csv(solved, "pair.csv", frequencies_hz=grid)
-```
-
-A mixed-mode file lists its ports as D1,2 D3,4 C1,2 C3,4; scikit-rf reads it and orders them D1,2 C1,2 D3,4 C3,4. `cuzo.export.s_parameters` returns the same S-parameters as numbers, with an estimate of every entry.
-
-### Synthesis in any variable
-
-`vary` is `w`, `s`, `g`, `h`, `h_top`, `t` or `er`.
-
-```python
-s = synthesize(smooth, {**pair, "solve": {"mode": "synthesize", "target": {"zdiff": 90.0}, "vary": "h"}})
-print(f"h = {s['synthesis']['value']:.1f} um for Zdiff = {s['synthesis']['achieved']:.1f} ohm")
-```
-
-```
-h = 63.7 um for Zdiff = 90.0 ohm
-```
-
-### Sweeps
-
-`sweep` analyses the line at every value of one input or every pair of values of two. Each entry holds the complete `analyze` result.
-
-```python
-from cuzo import sweep
-
-for entry in sweep(smooth, pair, {"h": [80.0, 120.0], "w": [100.0, 150.0]})["entries"]:
-    print(entry["values"], f"Zdiff = {entry['result']['outputs']['z_diff']:.1f} ohm")
-```
-
-```
-{'h': 80.0, 'w': 100.0} Zdiff = 98.5 ohm
-{'h': 80.0, 'w': 150.0} Zdiff = 81.7 ohm
-{'h': 120.0, 'w': 100.0} Zdiff = 111.3 ohm
-{'h': 120.0, 'w': 150.0} Zdiff = 95.3 ohm
-```
-
-### The field of each mode
-
-`field_map` returns the potential and the electric field of each mode on the mesh of its solve, for x ≥ 0, with the `analyze` result beside them.
-
-```python
-from cuzo import field_map
-
-odd = field_map(smooth, pair)["modes"]["odd"]
-x, y = odd["nodes"].T
-print(f"{odd['potential'].max():.0f} V on the trace, {odd['potential'].min():.0f} V on the plane")
-# with matplotlib: plt.tripcolor(x, y, odd["triangles"][:, :3], odd["potential"], shading="gouraud")
-```
-
-```
-1 V on the trace, 0 V on the plane
-```
-
-### Pairs of two widths, broadside pairs and three or four traces
-
-`w2` gives a pair's second trace its own width, `widths` and `gaps` place three or four traces side by side, and `broadside_layer` puts a pair's second trace on another signal layer. These lines return the C, L and characteristic-impedance matrices, each mode's εeff, delay and voltages, and the skew between the modes, each with its estimate; a pair also returns Zdiff and Zcomm. With conductor loss they return the R, L, G and C matrices at every frequency, and `cuzo.export` writes their S-parameters of 2N ports and tables of every matrix entry.
-
-```python
-asym = analyze(smooth, {**pair, "w2": 150.0})["outputs"]
-print(f"Zdiff = {asym['z_diff']:.1f} ohm, Zcomm = {asym['z_comm']:.1f} ohm, skew {asym['skew_ps_per_mm']:.2f} ps/mm")
-
-three = {"schema": "structure-v0", "signal_layer": "S", "coupled": True,
-         "widths": [100.0, 80.0, 100.0], "gaps": [120.0, 120.0]}
-modes = analyze(smooth, three)["outputs"]["modes"]
-print("eps_eff of the modes:", ", ".join(f"{m['eps_eff']:.3f}" for m in modes))
-
-copper = {"kind": "copper", "thickness": 18.0, "conductivity": 5.8e7}
-core = {"kind": "dielectric", "subtype": "core", "material": stackup["layers"][1]["material"]}
-broad = {"schema": "stackup-v0", "layers": [
-    {"id": "P1", "role": "plane", **copper}, {"id": "D1", "thickness": 150.0, **core},
-    {"id": "S1", "role": "signal", **copper}, {"id": "D2", "thickness": 120.0, **core},
-    {"id": "S2", "role": "signal", **copper}, {"id": "D3", "thickness": 150.0, **core},
-    {"id": "P2", "role": "plane", **copper}]}
-side = analyze(broad, {"schema": "structure-v0", "signal_layer": "S1", "broadside_layer": "S2", "coupled": True,
-                       "w": 100.0})["outputs"]
-print(f"broadside: Zdiff = {side['z_diff']:.1f} ohm, Zcomm = {side['z_comm']:.1f} ohm")
-```
-
-```
-Zdiff = 97.9 ohm, Zcomm = 33.5 ohm, skew 0.67 ps/mm
-eps_eff of the modes: 2.357, 2.678, 3.275
-broadside: Zdiff = 77.5 ohm, Zcomm = 40.2 ohm
-```
+- **Every result says how far to trust it:** an error estimate, a flag for convergence and, for losses, the models, sources and limits behind it.
+- **The first tolerance band that includes the solver's own error**, not only your fabrication tolerances.
+- **The first field solver that corrects the roughness loss counted twice** where two rough faces meet at a trace corner.
+- **The first that lets you say where the drawn copper face lies in the roughness**: at the mean surface, at the peaks, or at an offset.
+- **The first synthesis that returns its result's own error estimate** and, for a target out of reach, the impedances it can reach.
+- **The first open-source solver with error estimates for the resistance and inductance** of a lossy line.
 
 ## Install
 
-From a clone of this repository, with Python 3.12:
-
 ```bash
-pip install .
+pip install cuzo
 ```
 
-## Reproducibility
+cuzo runs on Python 3.12 to 3.15, on Windows and Linux.
 
-Bit-for-bit reproducible on each platform: a bit-identity chain verifies every release before it is tagged.
+## Your first impedance
 
-## The laminate library
+A 370 µm trace on 200 µm of FR-4, over a ground plane. Lengths are in µm, layers are listed from top to bottom.
 
-A dielectric layer can name a laminate construction instead of giving er and df. You supply the record, a JSON file
-with the Dk and Df your laminate maker prints, and cuzo uses the values printed at 10 GHz. The result carries the
-document, the place and the printed strings with them.
+```python
+import cuzo
 
-This record is invented and shows the format:
+top = {"id": "top", "kind": "copper", "role": "signal", "thickness": 35}
+core = {"id": "core", "kind": "dielectric", "subtype": "core", "thickness": 200, "material": {"er": 4.3}}
+gnd = {"id": "gnd", "kind": "copper", "role": "plane", "thickness": 35}
+stackup = {"layers": [top, core, gnd]}
+line = {"signal_layer": "top", "w": 370}
 
-```json
-{"version": "laminates-v1",
- "documents": {"ex": {"maker": "Example Laminates", "title": "EX-1 tables", "revision": "A",
-                      "date_printed": "January 2026"}},
- "products": {"EX-1": {"constructions": {"core 0.1 mm": {
-   "kind": "core", "document": "ex", "printed": {"thickness": "0.1 mm"},
-   "values": [
-     {"parameter": "Dk", "value_printed": "4.20", "value": 4.20, "unit": "1", "f_hz": 1e10,
-      "frequency_printed": "10 GHz", "method": "stripline resonator", "place": "page 1"},
-     {"parameter": "Df", "value_printed": "0.0123", "value": 0.0123, "unit": "1", "f_hz": 1e10,
-      "frequency_printed": "10 GHz", "method": "stripline resonator", "place": "page 1"}]}}}}}
+result = cuzo.analyze(stackup, line)
+print(f"Z0 = {result['outputs']['z0']:.2f} ohm")
+print(f"error estimate {result['quality']['est_error_by_output']['z0']:.2%}, converged: {result['quality']['converged']}")
 ```
 
-Load it with `record = cuzo.laminates.load("my_laminates.json")`, give the layer
-`"material": {"library": {"product": "EX-1", "construction": "core 0.1 mm"}}`, and pass `laminates=record` to
-`analyze()`. `help(cuzo.laminates)` describes every field.
+```
+Z0 = 49.17 ohm
+error estimate 0.09%, converged: True
+```
 
-## Licence
+The estimate is a relative ± band for the error of the calculation itself. If `converged` is False, the call ran out of time: [give it more](https://github.com/yiglz/cuzo/blob/main/docs/guide.md#when-a-call-has-not-converged).
 
-cuzo is free software under the GNU General Public License, version 3 or later (GPL-3.0-or-later): see [LICENSE](LICENSE) and the [licence page](https://www.gnu.org/licenses/gpl-3.0.html).
+## Everything cuzo does
 
-Copyright (C) 2026 Yiğit Gölebatmaz
+![Six cross-sections with their electric field: a microstrip under solder mask, a stripline, a coplanar line, a differential pair, three traces and a broadside pair](https://raw.githubusercontent.com/yiglz/cuzo/main/docs/structures.png)
 
-## Release notes
+*Six cross-sections solved by cuzo. Colour is the strength of the electric field; white lines join points of equal voltage, 0.1 V apart.*
 
-### 1.4.2
+| Capability | In one line |
+|---|---|
+| [Structures](https://github.com/yiglz/cuzo/blob/main/docs/guide.md#describe-your-board) | microstrip (bare, coated, embedded), stripline, coplanar; any number of dielectric layers; rectangular or etched traces |
+| [Pairs](https://github.com/yiglz/cuzo/blob/main/docs/guide.md#differential-pairs) | Zdiff, Zodd, Zeven, Zcomm, with the delay of each mode |
+| [Two widths, three and four traces, broadside pairs](https://github.com/yiglz/cuzo/blob/main/docs/guide.md#unequal-pairs-three-and-four-traces-broadside-pairs) | the full matrices, the modes and their skew |
+| [Synthesis](https://github.com/yiglz/cuzo/blob/main/docs/guide.md#find-a-dimension-for-a-target-impedance) | the width, gap, height, thickness or εr that meets a target |
+| [Tolerance band](https://github.com/yiglz/cuzo/blob/main/docs/guide.md#tolerance-band) | the impedance range of your fabrication tolerances, and what drives it |
+| [Losses](https://github.com/yiglz/cuzo/blob/main/docs/guide.md#losses) | attenuation, R, L, G and C at each frequency, split into dielectric, copper and roughness |
+| [Rough copper](https://github.com/yiglz/cuzo/blob/main/docs/guide.md#rough-copper) | roughness for each copper face |
+| [Files](https://github.com/yiglz/cuzo/blob/main/docs/guide.md#files-for-circuit-simulators) | Touchstone, W-element and CSV, checked before they are written |
+| [Sweeps](https://github.com/yiglz/cuzo/blob/main/docs/guide.md#sweeps) | one or two inputs over a list of values |
+| [Field](https://github.com/yiglz/cuzo/blob/main/docs/guide.md#the-field) | the potential and electric field of each mode |
+| [Laminate library](https://github.com/yiglz/cuzo/blob/main/docs/guide.md#laminate-library) | your laminate maker's printed Dk and Df, by name |
+| [Input check](https://github.com/yiglz/cuzo/blob/main/docs/guide.md#check-your-inputs) | warnings for mixed-up units and missing values, without a calculation |
+| [Copper by temperature](https://github.com/yiglz/cuzo/blob/main/docs/guide.md#copper-conductivity-by-temperature) | the conductivity of copper from 0 to 200 °C |
+| [Saved results](https://github.com/yiglz/cuzo/blob/main/docs/guide.md#save-a-result-and-verify-it) | a result kept with its inputs, solved again and compared |
+| [Result fields](https://github.com/yiglz/cuzo/blob/main/docs/guide.md#every-field-of-a-result) | a description of every field, with its unit |
 
-- Fixed: lossy results of a broadside pair without offset used half of the conductance and, in most cases, half of the capacitance: impedance up to twice the right value, attenuation and delay too low. R, L, the lossless results and pairs with an offset were right. Affects 1.4.0 and 1.4.1; please update.
-- New: every lossy call checks its capacitance against its own lossless analysis and ends with an error if the two differ.
-- Every other call returns the same numbers as 1.4.1.
+## Step by step
 
-### 1.4.1
+Each block goes on from the ones above it.
 
-- Fixed: a lossy call of a broadside pair never returned when an edge of one trace lay exactly above an edge of the other, as for two equal traces without offset.
-- Fixed: a lossy call with a trace of zero thickness never returned. It is now refused with a message.
-- Changed: copper too thin for the node limit is refused within seconds.
-- Every call that returned a result in 1.4.0 returns the same numbers.
+### A solder mask
 
-### 1.4.0
+The mask is one more layer on top, with its thickness on the substrate, on the trace and on its sides.
 
-- New: broadside-coupled pairs in stripline (`broadside_layer`), pairs of two widths (`w2`) and three or four traces side by side (`widths`, `gaps`), lossless and lossy, with their matrices, modes, skew and estimates. Their default time budget is set per family, from 2 s to 64 s.
-- New: `cuzo.export` writes their S-parameters of 2N ports, a pair's mixed mode with its conversion terms, and W-element and CSV tables of every matrix entry.
-- New: the setting `one_mesh` solves a lossy call on one conductor mesh, so R and L have no step at 100 MHz; its error estimates have their own calibration.
+```python
+mask = {"id": "mask", "kind": "mask", "on_substrate": 25, "on_trace": 15, "on_side": 10, "material": {"er": 3.5}}
+coated = {**stackup, "layers": [mask, top, core, gnd]}
 
-### 1.3.0
+print(f"Z0 = {cuzo.analyze(coated, line)['outputs']['z0']:.2f} ohm")
+```
 
-- New: `cuzo.export` writes Touchstone, W-element and CSV files, and `cuzo.grid` gives R, L, G and C on a dense frequency grid.
-- New: `synthesize()` varies `g`, `h`, `h_top`, `t` and `er` as well as `w` and `s`.
-- New: `sweep()` and `field_map()`.
-- Fixed: up to 1.2.4, `synthesize()` could raise an error for a target whose root lay at its search bracket's end. It never returned a wrong value.
+```
+Z0 = 47.78 ohm
+```
+
+### A stripline
+
+Put a dielectric and a second plane above the trace.
+
+```python
+roof, prepreg = {**gnd, "id": "roof"}, {**core, "id": "prepreg", "subtype": "prepreg"}
+buried = {**stackup, "layers": [roof, prepreg, top, core, gnd]}
+
+print(f"Z0 = {cuzo.analyze(buried, {**line, 'w': 150})['outputs']['z0']:.2f} ohm")
+```
+
+```
+Z0 = 49.00 ohm
+```
+
+### A differential pair
+
+`coupled` makes it a pair and `s` is the gap between the traces.
+
+```python
+pair = {**line, "w": 220, "coupled": True, "s": 150}
+
+z = cuzo.analyze(coated, pair)["outputs"]
+print(f"Zdiff = {z['z_diff']:.1f} ohm, Zcomm = {z['z_comm']:.1f} ohm")
+```
+
+```
+Zdiff = 93.3 ohm, Zcomm = 37.2 ohm
+```
+
+### The width for a target impedance
+
+`vary` names the dimension to find.
+
+```python
+found = cuzo.synthesize(coated, pair, target={"zdiff": 100}, vary="w")["synthesis"]
+
+print(f"w = {found['value']:.1f} um gives Zdiff = {found['achieved']:.2f} ohm")
+```
+
+```
+w = 180.9 um gives Zdiff = 100.00 ohm
+```
+
+### The tolerance band
+
+Give each dimension its ± tolerance.
+
+```python
+band = cuzo.analyze(stackup, {**line, "tolerances": {"w": 20, "h": 15, "er": 0.2}})["tolerance"]
+
+print(f"Z0 = {band['nominal']:.1f} ohm, from {band['band']['min']:.1f} to {band['band']['max']:.1f} ohm")
+for name, (low, high) in band["contributions"].items():
+    print(f"  {name}: {low:+.1f} to {high:+.1f} ohm")
+```
+
+```
+Z0 = 49.2 ohm, from 44.6 to 54.0 ohm
+  w: -1.5 to +1.5 ohm
+  h: -2.2 to +2.2 ohm
+  er: -1.0 to +1.0 ohm
+```
+
+![Left: impedance against trace width for three heights, with the width that gives 50 ohm marked on each curve. Right: bars of the impedance range from the height, width and permittivity tolerances and from all together](https://raw.githubusercontent.com/yiglz/cuzo/main/docs/design.png)
+
+*Left: the widths `synthesize` finds for 50 Ω, on the curves of a sweep. Right: the tolerance band above and the share of each tolerance.*
+
+### Losses with rough copper
+
+Losses need the copper's conductivity (S/m), the dielectric's loss tangent `df`, and the frequencies (Hz). `rq` is the roughness in µm rms.
+
+```python
+copper = {"conductivity": 5.8e7, "roughness": {"model": "gradient", "rq": 0.5, "level": "mean_surface"}}
+fr4 = {"er": 4.3, "er_freq": 1e9, "df": 0.02, "df_freq": 1e9}
+lossy = {**stackup, "layers": [{**top, **copper}, {**core, "material": fr4}, {**gnd, **copper}]}
+
+for point in cuzo.analyze(lossy, line, frequencies_hz=[1e9, 10e9])["points"]:
+    loss = point["modes"]["single"]["loss_budget"]
+    print(f"{point['f_hz'] / 1e9:g} GHz: {loss['total_db_per_m']:.2f} dB/m, of it dielectric "
+          f"{loss['dielectric_db_per_m']:.2f}, copper {loss['conductor_db_per_m']:.2f}, "
+          f"roughness {loss['roughness_db_per_m']:.2f}")
+```
+
+```
+1 GHz: 4.86 dB/m, of it dielectric 2.83, copper 1.81, roughness 0.22
+10 GHz: 37.82 dB/m, of it dielectric 28.43, copper 5.70, roughness 3.69
+```
+
+### A Touchstone file
+
+`solve_frequencies` picks the frequencies to solve, here 51, so this call takes about half a minute. The file can hold any others up to the highest.
+
+```python
+from cuzo.export import write_touchstone
+from cuzo.grid import solve_frequencies
+
+solved = cuzo.analyze(lossy, line, frequencies_hz=solve_frequencies(20e9, rough=True))
+grid = [k * 10e6 for k in range(2001)]  # 0 to 20 GHz
+
+print(write_touchstone(solved, length=50_000, path="line.s2p", frequencies_hz=grid))  # 50 mm of line
+```
+
+```
+line.s2p
+```
+
+![Left: loss against frequency up to 20 GHz, stacked from dielectric, copper and roughness loss. Right: S21 and S11 of 50 mm of the line in dB](https://raw.githubusercontent.com/yiglz/cuzo/main/docs/losses.png)
+
+*The lossy line up to 20 GHz: what its loss is made of, and the S-parameters of 50 mm of it.*
+
+### A sweep
+
+```python
+for entry in cuzo.sweep(stackup, line, {"w": [300, 370, 440]})["entries"]:
+    print(entry["values"], f"Z0 = {entry['result']['outputs']['z0']:.1f} ohm")
+```
+
+```
+{'w': 300} Z0 = 55.1 ohm
+{'w': 370} Z0 = 49.2 ohm
+{'w': 440} Z0 = 44.5 ohm
+```
+
+![Left: curves of equal differential impedance over trace width and gap, the 100 ohm curve thick. Right: near-end crosstalk against the gap for a microstrip and a stripline, on a logarithmic scale](https://raw.githubusercontent.com/yiglz/cuzo/main/docs/pairs.png)
+
+*Left: one sweep over the width and gap of a pair; every point of the thick line gives 100 Ω, the shaded band is ±10 %. Right: near-end crosstalk between two long traces, from their odd and even impedances; it falls much faster between two planes.*
+
+### The field
+
+Each mode has its potential and field on the mesh of its solve, as numpy arrays.
+
+```python
+odd = cuzo.field_map(stackup, pair)["modes"]["odd"]
+
+print(len(odd["nodes"]), "nodes, potential", odd["potential"].min(), "to", odd["potential"].max(), "V")
+# with matplotlib: plt.tripcolor(*odd["nodes"].T, odd["triangles"][:, :3], odd["potential"], shading="gouraud")
+```
+
+```
+1707 nodes, potential 0.0 to 1.0 V
+```
+
+### Two widths, three traces, a broadside pair
+
+`w2` gives the second trace its own width; `widths` and `gaps` place three or four traces; `broadside_layer` puts the second trace on another layer.
+
+```python
+uneven = cuzo.analyze(stackup, {**pair, "w2": 300})["outputs"]
+print(f"two widths: Zdiff = {uneven['z_diff']:.1f} ohm")
+
+three = {"signal_layer": "top", "coupled": True, "widths": [220, 220, 220], "gaps": [150, 150]}
+print("three traces, delays:", [f"{m['delay_ps_per_mm']:.2f}" for m in cuzo.analyze(stackup, three)["outputs"]["modes"]], "ps/mm")
+
+low, middle = {**top, "id": "low"}, {**core, "id": "middle", "thickness": 150}
+between = {**stackup, "layers": [roof, prepreg, top, middle, low, core, gnd]}
+stacked = {**line, "w": 120, "coupled": True, "broadside_layer": "low"}
+print(f"broadside: Zdiff = {cuzo.analyze(between, stacked)['outputs']['z_diff']:.1f} ohm")
+```
+
+```
+two widths: Zdiff = 93.2 ohm
+three traces, delays: ['5.24', '5.53', '6.16'] ps/mm
+broadside: Zdiff = 76.5 ohm
+```
+
+### Common mistakes
+
+Lengths are in µm, frequencies in Hz, conductivity in S/m. `check_input` finds a mixed-up unit before you calculate.
+
+```python
+for warning in cuzo.check_input(lossy, {**line, "w": 0.37}, frequencies_hz=[1, 10])["warnings"]:
+    print(f"{warning['field']}: {warning['text']}")
+```
+
+```
+structure.w: the trace's width is 0.37 um, outside the usual range of boards, 25 to 10000 um; it looks like a value in mm
+structure.solve.frequencies_hz: the highest frequency is 10 Hz, outside the usual range of boards, 1e+06 to 1e+11 Hz; it looks like a value in GHz or MHz
+```
+
+## How it is checked
+
+- **Exact solutions:** the impedance of a coaxial line and of 32 centred striplines within 0.06 %, at `fine` within 0.03 %.
+- **Independent reference solutions:** 351 cross-sections of seven structures against a separately written finite-element solver: every impedance and effective permittivity within 0.07 %, half of them within 0.03 %.
+- **Rough copper:** with every face rough, the resistance within −2.3 to +5.7 % of reference solutions that resolve the roughness itself.
+- **A measured microstrip:** 45.2 Ω computed with the εr measured on the same line, 45.5 ± 0.5 Ω measured.
+
+![Two charts of cuzo's error estimate against its error, for striplines with an exact solution and for cross-sections against an independent solver; every point lies above the line where both are equal](https://raw.githubusercontent.com/yiglz/cuzo/main/docs/accuracy.png)
+
+*cuzo's own error estimate against the error it made: 32 striplines with an exact solution, and 351 cross-sections against an independent solver. Every estimate is larger than the error.*
+
+The cases, the references and the limits are in [the validation document](https://github.com/yiglz/cuzo/blob/main/docs/accuracy.md).
+
+## More
+
+- **[The guide](https://github.com/yiglz/cuzo/blob/main/docs/guide.md)**: every capability step by step, and every input with its unit and default.
+- **[Questions and problems](https://github.com/yiglz/cuzo/issues)**: please open an issue.
+- **Cite cuzo** with [CITATION.cff](https://github.com/yiglz/cuzo/blob/main/CITATION.cff); GitHub's "Cite this repository" button formats it.
+- **Licence:** GNU General Public License, version 3 or later ([LICENSE](https://github.com/yiglz/cuzo/blob/main/LICENSE)). Copyright (C) 2026 Yiğit Gölebatmaz.
+
+## New in 1.5.0
+
+- **New calls:** `check_input`, `copper_conductivity`, `cuzo.record` (save a result, solve it again, compare) and `cuzo.schema` (every field described).
+- **Shorter calls:** frequencies, targets and the dimension to find go straight into the call.
+- **Synthesis, tolerance band and field** for broadside pairs and pairs of two widths; the field for three and four traces.
+- **Rough copper** for broadside pairs, pairs of two widths, three and four traces.
+- **Rough copper now also acts on C and G**, so the impedance and delay of a line with rough copper change.
+- **Files are checked before they are written**; a result that is not a passive line is refused with its reason.
+- **`mutual_refine`** has its own time limit of 60 s, so weakly coupled pairs meet their targets.
+
+[Release notes of earlier versions](https://github.com/yiglz/cuzo/blob/v1.4.2/README.md#release-notes)

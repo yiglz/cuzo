@@ -16,14 +16,17 @@
 
 """cuzo: 2D quasi-static field solver for PCB transmission-line cross-sections.
 
-Public API: `analyze`, `synthesize`, `sweep` and `field_map`.
+Public API: `analyze`, `synthesize`, `sweep` and `field_map`; `check_input`, warnings about the inputs without an
+analysis; `copper_conductivity`, copper's conductivity by temperature.
 """
 
-__version__ = "1.4.2"
+__version__ = "1.5.0"
 
 from cuzo.api import analyze  # noqa: E402  (needs __version__ defined first)
+from cuzo.copper import copper_conductivity  # noqa: E402
 from cuzo.field import field_map  # noqa: E402
+from cuzo.input_check import check_input  # noqa: E402
 from cuzo.synth.root import synthesize  # noqa: E402
 from cuzo.synth.sweep import sweep  # noqa: E402
 
-__all__ = ["__version__", "analyze", "synthesize", "sweep", "field_map"]
+__all__ = ["__version__", "analyze", "synthesize", "sweep", "field_map", "check_input", "copper_conductivity"]
